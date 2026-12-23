@@ -50,6 +50,18 @@ pub const CURRENT_PRODUCER_VERSION: &str = concat!("hzr-core/", env!("CARGO_PKG_
 
 pub struct Ledger {
     connection: Connection,
+    /// Путь к файлу SQLite (для замера размера до/после компакции).
+    db_path: Option<PathBuf>,
+    /// Наличие нормализованной таблицы `project_scopes` в открытой БД.
+    has_project_scopes: bool,
+}
+
+/// Отчёт о нормализации областей проектов и компакции (`VACUUM`) файла `hzr.sqlite`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LedgerCompactionReport {
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub migrated_rows: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1249,12 +1261,19 @@ fn scrub_sensitive_ledger_payloads(connection: &Connection) -> Result<(), Ledger
                 .map(|value| agent_identity_hash(&transaction, value))
                 .transpose()?;
             let evasion = infer_legacy_evasion(&recorded, route);
+            let scope_id = upsert_project_scope(&transaction, &project_hash, &scope_hashes)?;
+            let stored_scope_hashes = if scope_id.is_some() {
+                ""
+            } else {
+                scope_hashes.as_str()
+            };
             transaction
                 .execute(
                     "UPDATE commands
                         SET original_cmd = ?1, rtk_cmd = ?2, project_path = ?3,
                             session_id = NULL, operation_family = ?4, command_hash = ?5,
-                            project_hash = ?6, project_scope_hashes = ?7, session_hash = ?8,
+                            project_hash = ?6, project_scope_hashes = ?7, scope_id = ?25,
+                            session_hash = ?8,
                             agent = ?9, producer_version = ?10, accounting_policy_version = ?11,
                             route = COALESCE(route, ?12), agent_hash = ?13,
                             evasion_class = ?14, wrapper_depth = ?15,
@@ -1269,7 +1288,7 @@ fn scrub_sensitive_ledger_payloads(connection: &Connection) -> Result<(), Ledger
                         family,
                         command_hash,
                         project_hash,
-                        scope_hashes,
+                        stored_scope_hashes,
                         session_hash,
                         privacy_safe_agent(agent.as_deref()),
                         producer_version.as_deref().unwrap_or("legacy"),
@@ -1288,6 +1307,7 @@ fn scrub_sensitive_ledger_payloads(connection: &Connection) -> Result<(), Ledger
                             .and_then(|value| value.fidelity_reason.map(|reason| reason.as_str())),
                         evasion.map(|value| value.fidelity_validation.as_str()),
                         id,
+                        scope_id,
                     ],
                 )
                 .map_err(LedgerError::Database)?;
@@ -1378,7 +1398,213 @@ fn scrub_sensitive_ledger_payloads(connection: &Connection) -> Result<(), Ledger
     transaction.commit().map_err(LedgerError::Database)
 }
 
+/// Регистрирует или возвращает идентификатор нормализованного набора хэшей области проекта.
+fn upsert_project_scope(
+    connection: &Connection,
+    project_hash: &str,
+    scope_hashes: &str,
+) -> Result<Option<i64>, LedgerError> {
+    if project_hash.is_empty() || scope_hashes.is_empty() {
+        return Ok(None);
+    }
+    connection
+        .execute(
+            "INSERT INTO project_scopes (project_hash, scope_hashes_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(project_hash) DO UPDATE
+             SET scope_hashes_json = excluded.scope_hashes_json
+             WHERE length(excluded.scope_hashes_json) > length(project_scopes.scope_hashes_json)",
+            params![project_hash, scope_hashes],
+        )
+        .map_err(LedgerError::Database)?;
+    let id: i64 = connection
+        .query_row(
+            "SELECT id FROM project_scopes WHERE project_hash = ?1",
+            params![project_hash],
+            |row| row.get(0),
+        )
+        .map_err(LedgerError::Database)?;
+    Ok(Some(id))
+}
+
+/// Идемпотентная миграция денормализованных `project_scope_hashes` в справочник `project_scopes`.
+fn normalize_project_scopes(connection: &Connection) -> Result<u64, LedgerError> {
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(LedgerError::Database)?;
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO project_scopes (project_hash, scope_hashes_json)
+             SELECT project_hash, project_scope_hashes
+               FROM commands
+              WHERE scope_id IS NULL
+                AND project_hash IS NOT NULL AND project_hash != ''
+                AND project_scope_hashes IS NOT NULL AND project_scope_hashes != ''
+              GROUP BY project_hash",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO project_scopes (project_hash, scope_hashes_json)
+             SELECT project_hash, project_scope_hashes
+               FROM policy_events
+              WHERE scope_id IS NULL
+                AND project_hash IS NOT NULL AND project_hash != ''
+                AND project_scope_hashes IS NOT NULL AND project_scope_hashes != ''
+              GROUP BY project_hash",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    let commands_migrated = transaction
+        .execute(
+            "UPDATE commands
+                SET scope_id = (
+                        SELECT ps.id FROM project_scopes ps
+                         WHERE ps.project_hash = commands.project_hash
+                    ),
+                    project_scope_hashes = ''
+              WHERE scope_id IS NULL
+                AND project_hash IS NOT NULL AND project_hash != ''
+                AND EXISTS (
+                    SELECT 1 FROM project_scopes ps
+                     WHERE ps.project_hash = commands.project_hash
+                )",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    let policy_migrated = transaction
+        .execute(
+            "UPDATE policy_events
+                SET scope_id = (
+                        SELECT ps.id FROM project_scopes ps
+                         WHERE ps.project_hash = policy_events.project_hash
+                    ),
+                    project_scope_hashes = ''
+              WHERE scope_id IS NULL
+                AND project_hash IS NOT NULL AND project_hash != ''
+                AND EXISTS (
+                    SELECT 1 FROM project_scopes ps
+                     WHERE ps.project_hash = policy_events.project_hash
+                )",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    // Очищаем дублирующийся текст там, где `scope_id` уже проставлен.
+    let commands_cleared = transaction
+        .execute(
+            "UPDATE commands
+                SET project_scope_hashes = ''
+              WHERE scope_id IS NOT NULL
+                AND COALESCE(project_scope_hashes, '') != ''",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    let policy_cleared = transaction
+        .execute(
+            "UPDATE policy_events
+                SET project_scope_hashes = ''
+              WHERE scope_id IS NOT NULL
+                AND project_scope_hashes != ''",
+            [],
+        )
+        .map_err(LedgerError::Database)?;
+    transaction.commit().map_err(LedgerError::Database)?;
+    Ok((commands_migrated + policy_migrated + commands_cleared + policy_cleared) as u64)
+}
+
+/// Проверяет наличие таблицы `project_scopes` для безопасного чтения немигрированных БД.
+fn has_project_scopes_schema(connection: &Connection) -> bool {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_scopes'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Суммирует размер основного файла БД и сопутствующих WAL/SHM файлов на диске.
+fn sqlite_storage_bytes(
+    connection: &Connection,
+    db_path: Option<&Path>,
+) -> Result<u64, LedgerError> {
+    if let Some(path) = db_path {
+        let mut total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            total = total.saturating_add(
+                std::fs::metadata(PathBuf::from(sidecar))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+            );
+        }
+        return Ok(total);
+    }
+    let page_size: u64 = connection
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(LedgerError::Database)?;
+    let page_count: u64 = connection
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(LedgerError::Database)?;
+    Ok(page_size.saturating_mul(page_count))
+}
+
 impl Ledger {
+    pub(super) fn from_read_only_connection(connection: Connection, path: &Path) -> Self {
+        let has_project_scopes = has_project_scopes_schema(&connection);
+        Self {
+            connection,
+            db_path: Some(path.to_path_buf()),
+            has_project_scopes,
+        }
+    }
+
+    /// Возвращает SQL-выражение для разрешения `project_scope_hashes` таблицы `commands`.
+    pub(super) fn commands_scope_hashes_expr(&self) -> &'static str {
+        if self.has_project_scopes {
+            "COALESCE((SELECT ps.scope_hashes_json FROM project_scopes ps WHERE ps.id = commands.scope_id), commands.project_scope_hashes, '')"
+        } else {
+            "COALESCE(commands.project_scope_hashes, '')"
+        }
+    }
+
+    /// Возвращает SQL-выражение для разрешения `project_scope_hashes` таблицы `policy_events`.
+    fn policy_events_scope_hashes_expr(&self) -> &'static str {
+        if self.has_project_scopes {
+            "COALESCE((SELECT ps.scope_hashes_json FROM project_scopes ps WHERE ps.id = policy_events.scope_id), policy_events.project_scope_hashes, '')"
+        } else {
+            "COALESCE(policy_events.project_scope_hashes, '')"
+        }
+    }
+
+    /// Нормализует оставшиеся строки областей проектов, сбрасывает WAL и сжимает БД через `VACUUM`.
+    pub fn compact(&self) -> Result<LedgerCompactionReport, LedgerError> {
+        let before_bytes = sqlite_storage_bytes(&self.connection, self.db_path.as_deref())?;
+        let migrated_rows = if self.has_project_scopes {
+            normalize_project_scopes(&self.connection)?
+        } else {
+            0
+        };
+        self.connection
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 VACUUM;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(LedgerError::Database)?;
+        let after_bytes = sqlite_storage_bytes(&self.connection, self.db_path.as_deref())?;
+        Ok(LedgerCompactionReport {
+            before_bytes,
+            after_bytes,
+            migrated_rows,
+        })
+    }
+
     pub fn privacy_pseudonymizer(&self) -> Result<PrivacyPseudonymizer, LedgerError> {
         Ok(PrivacyPseudonymizer {
             key: ledger_identity_key(&self.connection)?,
@@ -1398,9 +1624,9 @@ impl Ledger {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(LedgerError::Database)?;
         connection
-            .busy_timeout(std::time::Duration::from_millis(250))
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
-        let ledger = Self { connection };
+        let ledger = Self::from_read_only_connection(connection, path);
         Ok((ledger.summary()?, ledger.efficiency_summary()?))
     }
 
@@ -1420,7 +1646,7 @@ impl Ledger {
         connection
             .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
-        Self { connection }.stats_collection(query)
+        Self::from_read_only_connection(connection, path).stats_collection(query)
     }
 
     /// Read exact-path local activity without creating or migrating the ledger.
@@ -1434,9 +1660,9 @@ impl Ledger {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(LedgerError::Database)?;
         connection
-            .busy_timeout(std::time::Duration::from_millis(250))
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
-        Self { connection }.project_activity(project_path)
+        Self::from_read_only_connection(connection, path).project_activity(project_path)
     }
 
     /// 0.11.2: the host-capped project totals and last session the dashboard shows beside
@@ -1465,9 +1691,9 @@ impl Ledger {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(LedgerError::Database)?;
         connection
-            .busy_timeout(std::time::Duration::from_millis(250))
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
-        let ledger = Self { connection };
+        let ledger = Self::from_read_only_connection(connection, path);
         Ok((
             ledger.host_visible_efficiency_summary(Some(project_path), None, false)?,
             ledger.last_session_summary(Some(project_path))?,
@@ -1495,9 +1721,9 @@ impl Ledger {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(LedgerError::Database)?;
         connection
-            .busy_timeout(std::time::Duration::from_millis(250))
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
-        let ledger = Self { connection };
+        let ledger = Self::from_read_only_connection(connection, path);
         let project_hash = privacy_identity_hash("project", project_path);
         Ok((
             ledger.session_efficiency_summary_for_hashes(
@@ -1527,6 +1753,12 @@ impl Ledger {
             .execute_batch(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA busy_timeout=5000;
+                 PRAGMA wal_autocheckpoint=1000;
+                 CREATE TABLE IF NOT EXISTS project_scopes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_hash TEXT NOT NULL UNIQUE,
+                    scope_hashes_json TEXT NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS usage_records (
                     trace_id TEXT PRIMARY KEY,
                     created_at_ms INTEGER NOT NULL,
@@ -1779,9 +2011,23 @@ impl Ledger {
             "fidelity_reservation_id TEXT",
             "host_grant_applied INTEGER NOT NULL DEFAULT 0",
             "command_summary TEXT", // 0.9.1
+            "scope_id INTEGER",
         ] {
             let _ = connection.execute(&format!("ALTER TABLE commands ADD COLUMN {column}"), []);
         }
+        let _ = connection.execute("ALTER TABLE policy_events ADD COLUMN scope_id INTEGER", []);
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_commands_scope_id ON commands(scope_id)",
+                [],
+            )
+            .map_err(LedgerError::Database)?;
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_policy_events_scope_id ON policy_events(scope_id)",
+                [],
+            )
+            .map_err(LedgerError::Database)?;
         connection
             .execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_commands_fidelity_reservation
@@ -1831,7 +2077,30 @@ impl Ledger {
         }
         migrate_legacy_ledgers(&connection, path)?;
         scrub_sensitive_ledger_payloads(&connection)?;
-        Ok(Self { connection })
+        // Однократная идемпотентная нормализация исторических `project_scope_hashes` в `project_scopes`.
+        let scopes_migrated: bool = connection
+            .query_row(
+                "SELECT 1 FROM hzr_migrations WHERE key = 'project_scopes_v1'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(LedgerError::Database)?
+            .unwrap_or(false);
+        if !scopes_migrated {
+            normalize_project_scopes(&connection)?;
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO hzr_migrations (key, completed_at_ms) VALUES ('project_scopes_v1', ?1)",
+                    params![now_ms()],
+                )
+                .map_err(LedgerError::Database)?;
+        }
+        Ok(Self {
+            connection,
+            db_path: Some(path.to_path_buf()),
+            has_project_scopes: true,
+        })
     }
 
     pub fn record(&self, record: &LedgerRecord) -> Result<(), LedgerError> {
@@ -2254,6 +2523,7 @@ impl Ledger {
     /// Aggregate evasion evidence without returning commands, paths, arguments, or identities.
     pub fn evasion_summary(&self, query: StatsQuery<'_>) -> Result<EvasionSummary, LedgerError> {
         let version_predicate = accounting_policy_predicate(query.include_legacy_versions);
+        let cmd_scope_expr = self.commands_scope_hashes_expr();
         let sql = format!(
             "SELECT evasion_class, COUNT(*), COALESCE(SUM(output_tokens), 0),
                     COALESCE(SUM(CASE WHEN avoidable = 1 THEN 1 ELSE 0 END), 0),
@@ -2264,7 +2534,7 @@ impl Ledger {
                         ('valid', 'not_requested') THEN 1 ELSE 0 END), 0)
                FROM commands
               WHERE evasion_class IS NOT NULL
-                AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                AND (?1 IS NULL OR instr('|' || {cmd_scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?2)
                 AND ({version_predicate})
               GROUP BY evasion_class"
@@ -2330,11 +2600,12 @@ impl Ledger {
                 .cmp(&left.delivered_tokens)
                 .then_with(|| left.class.cmp(&right.class))
         });
+        let policy_scope_expr = self.policy_events_scope_hashes_expr();
         let policy_sql = format!(
             "SELECT evasion_class, decision, COUNT(*),
                     COALESCE(SUM(CASE WHEN avoidable = 1 THEN 1 ELSE 0 END), 0)
                FROM policy_events
-              WHERE (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+              WHERE (?1 IS NULL OR instr('|' || {policy_scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?2)
                 AND ({version_predicate})
               GROUP BY evasion_class, decision"
@@ -2432,12 +2703,15 @@ impl Ledger {
         project_hash: Option<&str>,
     ) -> Result<SessionEfficiencySummary, LedgerError> {
         let neutral_predicate = savings_neutral_sql_predicate("rtk_cmd");
-        let measured_scope = "session_hash IN (?1, ?2)
+        let scope_expr = self.commands_scope_hashes_expr();
+        let measured_scope = format!(
+            "session_hash IN (?1, ?2)
                AND accounting_policy_version = ?3
                AND measurement = 'estimated'
                AND COALESCE(route, '') != 'native_unaccounted'
                AND accounting_stage = 'internal_transport'
-               AND (?4 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?4 || '|') > 0)";
+               AND (?4 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?4 || '|') > 0)"
+        );
         let totals_query = format!(
             "SELECT
                 COUNT(*),
@@ -2479,17 +2753,20 @@ impl Ledger {
                 },
             )
             .map_err(LedgerError::Database)?;
-        let (total_observed, stage_excluded, excluded_legacy) = self
-            .connection
-            .query_row(
-                "SELECT
+        let observed_query = format!(
+            "SELECT
                     COALESCE(SUM(accounting_policy_version = ?3), 0),
                     COALESCE(SUM(accounting_policy_version = ?3 AND
                         COALESCE(accounting_stage, 'unknown') != 'internal_transport'), 0),
                     COALESCE(SUM(COALESCE(accounting_policy_version, '') != ?3), 0)
                    FROM commands
                   WHERE session_hash IN (?1, ?2)
-                    AND (?4 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?4 || '|') > 0)",
+                    AND (?4 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?4 || '|') > 0)"
+        );
+        let (total_observed, stage_excluded, excluded_legacy) = self
+            .connection
+            .query_row(
+                &observed_query,
                 params![
                     session_hash,
                     legacy_session_hash,
@@ -2573,17 +2850,21 @@ impl Ledger {
         project_path: Option<&str>,
     ) -> Result<Option<hzr_protocol::LastSession>, LedgerError> {
         let project_hash = project_path.map(|value| privacy_identity_hash("project", value));
-        let session_hash: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT session_hash FROM commands
+        let scope_expr = self.commands_scope_hashes_expr();
+        let last_session_sql = format!(
+            "SELECT session_hash FROM commands
                   WHERE session_hash LIKE 'hmac-sha256:%'
                     AND accounting_policy_version = ?1
                     AND measurement = 'estimated'
                     AND accounting_stage = 'internal_transport'
-                    AND (?2 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?2 || '|') > 0)
+                    AND (?2 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?2 || '|') > 0)
                   ORDER BY id DESC
-                  LIMIT 1",
+                  LIMIT 1"
+        );
+        let session_hash: Option<String> = self
+            .connection
+            .query_row(
+                &last_session_sql,
                 params![CURRENT_ACCOUNTING_POLICY_VERSION, project_hash],
                 |row| row.get(0),
             )
@@ -2622,10 +2903,8 @@ impl Ledger {
         };
         let optimized_operations = route_operations(OperationRoute::Optimized);
         let raw_operations = route_operations(OperationRoute::Bypassed);
-        let (first_record_at, last_record_at, duration_seconds, agent) = self
-            .connection
-            .query_row(
-                "SELECT datetime(MIN(CAST(strftime('%s', timestamp) AS INTEGER)), 'unixepoch'),
+        let window_sql = format!(
+            "SELECT datetime(MIN(CAST(strftime('%s', timestamp) AS INTEGER)), 'unixepoch'),
                         datetime(MAX(CAST(strftime('%s', timestamp) AS INTEGER)), 'unixepoch'),
                         COALESCE(MAX(CAST(strftime('%s', timestamp) AS INTEGER))
                                - MIN(CAST(strftime('%s', timestamp) AS INTEGER)), 0),
@@ -2636,8 +2915,17 @@ impl Ledger {
                    FROM commands
                   WHERE session_hash = ?1
                     AND accounting_policy_version = ?2
-                    AND (?3 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?3 || '|') > 0)",
-                params![session_hash, CURRENT_ACCOUNTING_POLICY_VERSION, project_hash],
+                    AND (?3 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?3 || '|') > 0)"
+        );
+        let (first_record_at, last_record_at, duration_seconds, agent) = self
+            .connection
+            .query_row(
+                &window_sql,
+                params![
+                    session_hash,
+                    CURRENT_ACCOUNTING_POLICY_VERSION,
+                    project_hash
+                ],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
@@ -2860,6 +3148,7 @@ impl Ledger {
         session_hash: Option<&str>, // 0.11.2: the last-session slice measures its own tax
     ) -> Result<(u64, u64), LedgerError> {
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let query = format!(
             "WITH scoped AS (
                 SELECT command_hash, session_hash, route, input_tokens, output_tokens,
@@ -2870,7 +3159,7 @@ impl Ledger {
                    AND accounting_stage = 'internal_transport'
                    AND measurement = 'estimated'
                    AND ({version_predicate})
-                   AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                   AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                    AND length(?2) = 1
                    AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
                    AND (?4 IS NULL OR session_hash = ?4)
@@ -2936,6 +3225,7 @@ impl Ledger {
     ) -> Result<EfficiencySummary, LedgerError> {
         let neutral_predicate = savings_neutral_sql_predicate("rtk_cmd");
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let totals_query = format!(
             "SELECT
                 COUNT(*),
@@ -2954,7 +3244,7 @@ impl Ledger {
                AND COALESCE(route, '') != 'native_unaccounted'
                AND accounting_stage = 'internal_transport'
                AND ({version_predicate})
-               AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+               AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                AND length(?2) = 1
                AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)"
         );
@@ -3006,7 +3296,7 @@ impl Ledger {
                     COALESCE(SUM(route = 'native_unaccounted'), 0),
                     COALESCE(SUM(measurement = 'unmeasured' AND route = 'bypassed'), 0)
                FROM commands
-              WHERE (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+              WHERE (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND length(?2) = 1
                 AND accounting_stage = 'internal_transport'
                 AND ({version_predicate})
@@ -3042,7 +3332,7 @@ impl Ledger {
                FROM commands
               WHERE COALESCE(accounting_stage, 'unknown') != 'internal_transport'
                 AND ({version_predicate})
-                AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND length(?2) = 1
                 AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)"
         );
@@ -3070,7 +3360,7 @@ impl Ledger {
         summary.filter_induced_rerun_tokens_estimated = rerun_tokens;
         let channels_query = format!(
             "SELECT channel, COUNT(*) FROM commands
-              WHERE (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+              WHERE (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND length(?2) = 1
                 AND accounting_stage = 'internal_transport'
                 AND ({version_predicate})
@@ -3118,7 +3408,7 @@ impl Ledger {
                 AND COALESCE(route, '') = 'optimized'
                 AND accounting_stage = 'internal_transport'
                 AND ({version_predicate})
-                AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND length(?2) = 1
                 AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)"
         );
@@ -3157,7 +3447,7 @@ impl Ledger {
                         '{CURRENT_ACCOUNTING_POLICY_VERSION}',
                         '{LEGACY_ACCOUNTING_POLICY_VERSION_V1}'
                   )
-                    AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                    AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                     AND length(?2) = 1
                     AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)"
             );
@@ -3188,6 +3478,7 @@ impl Ledger {
         let neutral_predicate = savings_neutral_sql_predicate("rtk_cmd");
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
         let legacy_raw_predicate = raw_route_sql_predicate("rtk_cmd");
+        let scope_expr = self.commands_scope_hashes_expr();
         let by_command_query = format!(
             "WITH public_rows AS (
                 SELECT
@@ -3239,7 +3530,7 @@ impl Ledger {
                   AND COALESCE(route, '') != 'native_unaccounted'
                   AND accounting_stage = 'internal_transport'
                   AND ({version_predicate})
-                  AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                  AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                   AND length(?2) = 1
                   AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
                   AND (?4 IS NULL OR session_hash = ?4)
@@ -3326,6 +3617,7 @@ impl Ledger {
         let ceiling = host_output_ceiling_tokens();
         let neutral_predicate = savings_neutral_sql_predicate("rtk_cmd");
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let query = format!(
             "WITH scoped AS (
                 SELECT CASE WHEN ({neutral_predicate}) THEN output_tokens ELSE input_tokens END
@@ -3336,7 +3628,7 @@ impl Ledger {
                    AND COALESCE(route, '') != 'native_unaccounted'
                    AND accounting_stage = 'internal_transport'
                    AND ({version_predicate})
-                   AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                   AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                    AND length(?2) = 1
                    AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
                    AND (?4 IS NULL OR session_hash = ?4)
@@ -3385,6 +3677,7 @@ impl Ledger {
         include_legacy_versions: bool,
     ) -> Result<Vec<OperationModeSummary>, LedgerError> {
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let query = format!(
             "SELECT operation_kind, operation_mode, accounting_stage, COUNT(*),
                     COALESCE(SUM(output_tokens), 0)
@@ -3392,7 +3685,7 @@ impl Ledger {
               WHERE operation_kind IS NOT NULL
                 AND operation_mode IS NOT NULL
                 AND accounting_stage IS NOT NULL
-                AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR ?2 IS NOT NULL)
                 AND ({version_predicate})
                 AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
@@ -3587,11 +3880,31 @@ impl Ledger {
                 .unwrap_or(&classification.operation),
         );
         let replacement = first_class_replacement(recorded_command);
-        let replacement_capability =
+        // Определяем возможность управляемой замены:
+        // - Optimized или наличие прямой замены -> Available;
+        // - Bypassed с конкретной непустой/нередактированной командой без фильтра -> Unavailable ("no_managed_filter");
+        // - пустые/редактированные или недостаточные данные -> Unknown.
+        let trimmed_recorded = recorded_command.trim();
+        let has_concrete_command = !trimmed_recorded.is_empty()
+            && trimmed_recorded != "[redacted]"
+            && !trimmed_recorded.starts_with("[redacted:")
+            && !matches!(
+                classification.operation.as_str(),
+                "operation" | "unknown" | "raw" | "proxy"
+            );
+        let (replacement_capability, replacement_reason) =
             if attribution.route == OperationRoute::Optimized || replacement.is_some() {
-                ReplacementCapability::Available
+                (
+                    ReplacementCapability::Available,
+                    replacement.as_ref().map(|value| value.rationale),
+                )
+            } else if attribution.route == OperationRoute::Bypassed && has_concrete_command {
+                (
+                    ReplacementCapability::Unavailable,
+                    Some("no_managed_filter"),
+                )
             } else {
-                ReplacementCapability::Unknown
+                (ReplacementCapability::Unknown, None)
             };
         let replacement_route = replacement
             .as_ref()
@@ -3601,6 +3914,13 @@ impl Ledger {
             &format!("{original_command}\0{recorded_command}"),
         );
         let (project_hash, project_scope_hashes) = project_hashes(attribution.project_path);
+        let scope_id =
+            upsert_project_scope(&self.connection, &project_hash, &project_scope_hashes)?;
+        let stored_scope_hashes = if scope_id.is_some() {
+            ""
+        } else {
+            project_scope_hashes.as_str()
+        };
         let session_hash = attribution
             .session_id
             .map(|value| session_identity_hash(&self.connection, value))
@@ -3618,7 +3938,7 @@ impl Ledger {
                     accounting_stage, requested_mode, effective_mode, search_strategy,
                     search_fallback_code, search_include_content, result_limit, path_scope_count,
                     filter_level, range_from, range_to, source_bytes, operation_family,
-                    command_hash, project_hash, project_scope_hashes, session_hash,
+                    command_hash, project_hash, project_scope_hashes, scope_id, session_hash,
                     agent_hash, producer_version, accounting_policy_version,
                     evasion_class, wrapper_depth, interpreter_kind, path_form, stage_count,
                     hatch_marker, avoidable, enforcement_tier, fidelity_reason,
@@ -3627,7 +3947,7 @@ impl Ledger {
                  ) VALUES (
                     datetime('now'), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27,
-                    ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
+                    ?28, ?29, ?30, ?31, ?51, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40,
                     ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50
                  )",
                 params![
@@ -3669,7 +3989,7 @@ impl Ledger {
                     family,
                     command_hash,
                     project_hash,
-                    project_scope_hashes,
+                    stored_scope_hashes,
                     session_hash,
                     agent_hash,
                     CURRENT_PRODUCER_VERSION,
@@ -3686,13 +4006,14 @@ impl Ledger {
                     evasion.map(|value| value.fidelity_validation.as_str()),
                     replacement_capability.as_str(),
                     replacement_route,
-                    replacement.as_ref().map(|value| value.rationale),
+                    replacement_reason,
                     accounting.host_grant_applied,
                     // 0.9.1: a placeholder original (`[engine receipt]`) is not a command;
                     // a row with no summary falls back to its family in every view.
                     (!original_command.starts_with('['))
                         .then(|| crate::operation::command_summary(original_command))
                         .flatten(),
+                    scope_id,
                 ],
             )
             .map_err(LedgerError::Database)?;
@@ -3813,13 +4134,23 @@ impl Ledger {
         } else {
             saved as f64 * 100.0 / record.input_tokens as f64
         };
+        let scope_id = upsert_project_scope(
+            &self.connection,
+            record.project_hash.as_str(),
+            record.project_scope_hashes.as_str(),
+        )?;
+        let stored_scope_hashes = if scope_id.is_some() {
+            ""
+        } else {
+            record.project_scope_hashes.as_str()
+        };
         self.connection
             .execute(
                 "INSERT OR IGNORE INTO commands (
                     timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens,
                     saved_tokens, savings_pct, exec_time_ms, project_path, agent, session_id,
                     channel, measurement, route, operation_family, command_hash, project_hash,
-                    project_scope_hashes, session_hash, agent_hash, producer_version,
+                    project_scope_hashes, scope_id, session_hash, agent_hash, producer_version,
                     accounting_policy_version, evasion_class, wrapper_depth, interpreter_kind,
                     path_form, stage_count, hatch_marker, avoidable, enforcement_tier,
                     fidelity_reason, fidelity_validation, fidelity_reservation_id
@@ -3827,7 +4158,7 @@ impl Ledger {
                  ) VALUES (
                     datetime('now'), '[redacted:execution]', 'rtk raw execution', ?1, ?2, ?3,
                     ?4, ?5, '[redacted]', ?6, NULL, 'hook_cli', ?14, 'bypassed',
-                    'execution', ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?15, ?16, ?17, ?18,
+                    'execution', ?7, ?8, ?9, ?27, ?10, ?11, ?12, ?13, ?15, ?16, ?17, ?18,
                     ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26
                  )",
                 params![
@@ -3839,7 +4170,7 @@ impl Ledger {
                     record.agent.as_deref(),
                     privacy_identity_hash("command", &record.reservation_id),
                     record.project_hash.as_str(),
-                    record.project_scope_hashes.as_str(),
+                    stored_scope_hashes,
                     record.session_hash.as_deref(),
                     record.agent_hash.as_deref(),
                     CURRENT_PRODUCER_VERSION,
@@ -3857,6 +4188,7 @@ impl Ledger {
                     record.evasion.fidelity_validation.as_str(),
                     record.reservation_id.as_str(),
                     record.host_grant_applied,
+                    scope_id,
                 ],
             )
             .map_err(LedgerError::Database)?;
@@ -3867,6 +4199,13 @@ impl Ledger {
     /// a separate table so Ask/Deny/Correction cannot inflate operation or savings counters.
     pub fn record_policy_event(&self, event: PolicyEvent<'_>) -> Result<(), LedgerError> {
         let (project_hash, project_scope_hashes) = project_hashes(event.project_path);
+        let scope_id =
+            upsert_project_scope(&self.connection, &project_hash, &project_scope_hashes)?;
+        let stored_scope_hashes = if scope_id.is_some() {
+            ""
+        } else {
+            project_scope_hashes.as_str()
+        };
         let session_hash = event
             .session_id
             .map(|value| session_identity_hash(&self.connection, value))
@@ -3882,18 +4221,18 @@ impl Ledger {
         self.connection
             .execute(
                 "INSERT INTO policy_events (
-                    timestamp, project_hash, project_scope_hashes, session_hash, agent,
+                    timestamp, project_hash, project_scope_hashes, scope_id, session_hash, agent,
                     agent_hash, evasion_class, wrapper_depth, interpreter_kind, path_form,
                     stage_count, hatch_marker, avoidable, enforcement_tier, fidelity_reason,
                     fidelity_validation, decision, replacement_family, command_hash,
                     producer_version, accounting_policy_version
                  ) VALUES (
-                    datetime('now'), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    datetime('now'), ?1, ?2, ?21, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
                  )",
                 params![
                     project_hash,
-                    project_scope_hashes,
+                    stored_scope_hashes,
                     session_hash,
                     privacy_safe_agent(event.agent),
                     agent_hash,
@@ -3912,6 +4251,7 @@ impl Ledger {
                     command_hash,
                     CURRENT_PRODUCER_VERSION,
                     CURRENT_ACCOUNTING_POLICY_VERSION,
+                    scope_id,
                 ],
             )
             .map_err(LedgerError::Database)?;
@@ -3961,10 +4301,11 @@ impl Ledger {
         include_legacy_versions: bool,
     ) -> Result<BypassSummary, LedgerError> {
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let totals_query = format!(
             "SELECT COUNT(*), COALESCE(SUM(output_tokens), 0)
                FROM commands
-              WHERE (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+              WHERE (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR ?2 IS NOT NULL)
                 AND accounting_stage = 'internal_transport'
                 AND ({version_predicate})
@@ -3989,7 +4330,7 @@ impl Ledger {
              WHERE ({})
                AND accounting_stage = 'internal_transport'
                AND ({version_predicate})
-               AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+               AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                AND (?2 IS NULL OR ?2 IS NOT NULL)
                AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
              GROUP BY rtk_cmd, replacement_capability, replacement_route, replacement_reason",
@@ -4094,11 +4435,12 @@ impl Ledger {
         include_legacy_versions: bool,
     ) -> Result<Vec<OperationFamilySummary>, LedgerError> {
         let version_predicate = accounting_policy_predicate(include_legacy_versions);
+        let scope_expr = self.commands_scope_hashes_expr();
         let query = format!(
             "SELECT rtk_cmd, route, COALESCE(operation_family, operation_kind),
                     replacement_capability, COUNT(*), COALESCE(SUM(output_tokens), 0)
                FROM commands
-              WHERE (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+              WHERE (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR ?2 IS NOT NULL)
                 AND (?3 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?3)
                 AND accounting_stage = 'internal_transport'
@@ -4189,6 +4531,7 @@ impl Ledger {
         let measured_predicate =
             "measurement = 'estimated' AND COALESCE(route, '') != 'native_unaccounted'";
         let headline_stage_predicate = "accounting_stage = 'internal_transport'";
+        let scope_expr = self.commands_scope_hashes_expr();
         let activity_query = format!(
             "SELECT
                 COUNT(*),
@@ -4206,7 +4549,7 @@ impl Ledger {
                 MIN(timestamp),
                 MAX(timestamp)
              FROM commands
-             WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
+             WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
                AND accounting_policy_version = ?2
                AND command_hash IS NOT NULL
                AND {headline_stage_predicate}"
@@ -4260,7 +4603,7 @@ impl Ledger {
                 &format!(
                     "SELECT COUNT(*)
                      FROM commands
-                     WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
+                     WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
                        AND accounting_policy_version = ?2
                        AND measurement = 'estimated'
                        AND COALESCE(route, '') != 'native_unaccounted'
@@ -4279,7 +4622,7 @@ impl Ledger {
                 &format!(
                     "SELECT COUNT(*)
                      FROM commands
-                     WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
+                     WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
                        AND accounting_policy_version = ?2
                        AND measurement = 'estimated'
                        AND COALESCE(route, '') != 'native_unaccounted'
@@ -4292,51 +4635,58 @@ impl Ledger {
                 |row| row.get(0),
             )
             .map_err(LedgerError::Database)?;
+        let native_and_unmeasured_sql = format!(
+            "SELECT
+                    COALESCE(SUM(route = 'native_unaccounted'), 0),
+                    COALESCE(SUM(measurement = 'unmeasured' AND route = 'bypassed'), 0)
+                 FROM commands
+                 WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
+                   AND accounting_policy_version = ?2
+                   AND command_hash IS NOT NULL
+                   AND accounting_stage = 'internal_transport'"
+        );
         (
             summary.native_unaccounted_operations,
             summary.unmeasured_bypass_operations,
         ) = self
             .connection
             .query_row(
-                "SELECT
-                    COALESCE(SUM(route = 'native_unaccounted'), 0),
-                    COALESCE(SUM(measurement = 'unmeasured' AND route = 'bypassed'), 0)
-                 FROM commands
-                 WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
-                   AND accounting_policy_version = ?2
-                   AND command_hash IS NOT NULL
-                   AND accounting_stage = 'internal_transport'",
+                &native_and_unmeasured_sql,
                 params![project_hash, CURRENT_ACCOUNTING_POLICY_VERSION],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(LedgerError::Database)?;
+        let excluded_legacy_sql = format!(
+            "SELECT COUNT(*) FROM commands
+                  WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
+                    AND accounting_policy_version != ?2
+                    AND command_hash IS NOT NULL
+                    AND accounting_stage = 'internal_transport'"
+        );
         summary.excluded_legacy_operations = self
             .connection
             .query_row(
-                "SELECT COUNT(*) FROM commands
-                  WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
-                    AND accounting_policy_version != ?2
-                    AND command_hash IS NOT NULL
-                    AND accounting_stage = 'internal_transport'",
+                &excluded_legacy_sql,
                 params![project_hash, CURRENT_ACCOUNTING_POLICY_VERSION],
                 |row| row.get(0),
             )
             .map_err(LedgerError::Database)?;
-        let mut statement = self
-            .connection
-            .prepare_cached(
-                "SELECT id, timestamp, rtk_cmd, agent, command_hash, project_hash, session_hash,
+        let recent_sql = format!(
+            "SELECT id, timestamp, rtk_cmd, agent, command_hash, project_hash, session_hash,
                         input_tokens, output_tokens, input_tokens - output_tokens, exec_time_ms,
                         COALESCE(route, ''), producer_version, accounting_policy_version,
                         command_summary
                  FROM commands
-                 WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
+                 WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
                    AND accounting_policy_version = ?2
                    AND command_hash IS NOT NULL
                    AND accounting_stage = 'internal_transport'
                  ORDER BY id DESC
-                 LIMIT 24",
-            )
+                 LIMIT 24"
+        );
+        let mut statement = self
+            .connection
+            .prepare_cached(&recent_sql)
             .map_err(LedgerError::Database)?;
         summary.recent_operations = statement
             .query_map(
@@ -4395,6 +4745,7 @@ impl Ledger {
         project_hash: &str,
     ) -> Result<Vec<ProjectCommandBreakdown>, LedgerError> {
         let raw_predicate = raw_route_sql_predicate("rtk_cmd");
+        let scope_expr = self.commands_scope_hashes_expr();
         let query = format!(
             "SELECT COALESCE(command_summary, rtk_cmd) AS command,
                     COUNT(*),
@@ -4404,7 +4755,7 @@ impl Ledger {
                     COALESCE(SUM(CASE WHEN ({raw_predicate}) THEN 0 ELSE input_tokens - output_tokens END), 0),
                     CAST(COALESCE(AVG(exec_time_ms), 0) AS INTEGER)
              FROM commands
-             WHERE instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0
+             WHERE instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0
                AND accounting_policy_version = ?2
                AND command_hash IS NOT NULL
                AND measurement = 'estimated'
@@ -7497,5 +7848,301 @@ mod tests {
             .expect("receipt plan details")
             .join("\n");
         assert!(receipt_plan.contains("idx_provider_economic_session_project"));
+    }
+
+    #[test]
+    fn replacement_capability_distinguishes_available_unavailable_and_unknown() {
+        let directory = tempdir().expect("temp directory");
+        let ledger = Ledger::open(&directory.path().join("ledger.sqlite")).expect("ledger");
+
+        // 1. Оптимизированная команда -> Available.
+        ledger
+            .record_operation_attributed(
+                "git status",
+                "hzr git status",
+                200,
+                40,
+                5,
+                OperationAttribution {
+                    project_path: "/work/repo",
+                    agent: Some("codex"),
+                    session_id: Some("cap-session"),
+                    channel: OperationChannel::HookCli,
+                    measurement: OperationMeasurement::Estimated,
+                    route: OperationRoute::Optimized,
+                },
+            )
+            .expect("optimized row");
+
+        // 2. Bypassed с прямой заменой на HZR -> Available + replacement_route.
+        ledger
+            .record_operation_attributed(
+                "rtk raw hzr read src/lib.rs",
+                "rtk raw hzr read src/lib.rs",
+                100,
+                100,
+                3,
+                OperationAttribution {
+                    project_path: "/work/repo",
+                    agent: Some("codex"),
+                    session_id: Some("cap-session"),
+                    channel: OperationChannel::HookCli,
+                    measurement: OperationMeasurement::Estimated,
+                    route: OperationRoute::Bypassed,
+                },
+            )
+            .expect("bypassed with hzr replacement");
+
+        // 3. Реальная bypassed-команда без фильтра -> Unavailable + no_managed_filter.
+        ledger
+            .record_operation_attributed(
+                "python3 script.py",
+                "rtk raw python3 script.py",
+                120,
+                120,
+                4,
+                OperationAttribution {
+                    project_path: "/work/repo",
+                    agent: Some("codex"),
+                    session_id: Some("cap-session"),
+                    channel: OperationChannel::HookCli,
+                    measurement: OperationMeasurement::Estimated,
+                    route: OperationRoute::Bypassed,
+                },
+            )
+            .expect("bypassed without managed filter");
+
+        // 4. Редактированная/пустая bypassed-команда без контекста -> Unknown.
+        for empty_cmd in ["", "[redacted]", "rtk raw"] {
+            ledger
+                .record_operation_attributed(
+                    empty_cmd,
+                    empty_cmd,
+                    10,
+                    10,
+                    1,
+                    OperationAttribution {
+                        project_path: "/work/repo",
+                        agent: Some("codex"),
+                        session_id: Some("cap-session"),
+                        channel: OperationChannel::HookCli,
+                        measurement: OperationMeasurement::Estimated,
+                        route: OperationRoute::Bypassed,
+                    },
+                )
+                .expect("unknown capability row");
+        }
+
+        let rows: Vec<(Option<String>, Option<String>, Option<String>)> = ledger
+            .connection
+            .prepare(
+                "SELECT replacement_capability, replacement_route, replacement_reason
+                   FROM commands
+                  ORDER BY id ASC",
+            )
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].0.as_deref(), Some("available"));
+        assert_eq!(rows[1].0.as_deref(), Some("available"));
+        assert!(rows[1].1.is_some());
+        assert_eq!(rows[2].0.as_deref(), Some("unavailable"));
+        assert_eq!(rows[2].2.as_deref(), Some("no_managed_filter"));
+        for row in &rows[3..] {
+            assert_eq!(row.0.as_deref(), Some("unknown"));
+            assert!(row.2.is_none());
+        }
+    }
+
+    #[test]
+    fn project_scopes_normalization_and_compaction_preserve_aggregates_and_shrink_storage() {
+        let directory = tempdir().expect("temp directory");
+        let path = directory.path().join("ledger.sqlite");
+        let project = "/Users/dev/org/team/monorepo/services/payments/api";
+        let parent_scope = "/Users/dev/org/team/monorepo";
+        let (project_hash, scope_hashes) = super::project_hashes(project);
+
+        {
+            let ledger = Ledger::open(&path).expect("ledger");
+            // Вставляем новые строки — они сразу должны идти через `project_scopes`.
+            for idx in 0..5 {
+                ledger
+                    .record_operation_attributed(
+                        &format!("git status {idx}"),
+                        "hzr git status",
+                        500,
+                        100,
+                        10,
+                        OperationAttribution {
+                            project_path: project,
+                            agent: Some("codex"),
+                            session_id: Some("norm-session"),
+                            channel: OperationChannel::HookCli,
+                            measurement: OperationMeasurement::Estimated,
+                            route: OperationRoute::Optimized,
+                        },
+                    )
+                    .expect("record operation");
+            }
+            ledger
+                .record_policy_event(PolicyEvent {
+                    project_path: project,
+                    agent: Some("codex"),
+                    session_id: Some("norm-session"),
+                    evasion: EvasionAttribution {
+                        class: EvasionClass::E5PipelineOrRedirect,
+                        wrapper_depth: 0,
+                        interpreter: None,
+                        path_form: EvasionPathForm::Bare,
+                        stage_count: 2,
+                        hatch_marker: false,
+                        avoidable: true,
+                        tier: EnforcementTier::T1NamedCorrection,
+                        fidelity_reason: None,
+                        fidelity_validation: FidelityValidation::NotRequested,
+                    },
+                    decision: PolicyDecision::Ask,
+                    replacement_family: Some("git"),
+                    command_identity: Some("git log | head"),
+                })
+                .expect("record policy event");
+
+            // Проверяем, что для новых строк `scope_id` заполнен, а дублирующий текст пуст.
+            let unnormalized_new: i64 = ledger
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM commands
+                      WHERE scope_id IS NULL OR project_scope_hashes != ''",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count unnormalized");
+            assert_eq!(unnormalized_new, 0);
+
+            // Имитируем исторические денормализованные строки с большим повторяющимся `project_scope_hashes`.
+            let long_scopes = format!("{scope_hashes}|{}", "sha256:pad".repeat(40));
+            for i in 0..400 {
+                ledger
+                    .connection
+                    .execute(
+                        "INSERT INTO commands (
+                            timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens,
+                            saved_tokens, savings_pct, exec_time_ms, project_path, agent,
+                            channel, measurement, route, accounting_stage, operation_family,
+                            command_hash, project_hash, project_scope_hashes, scope_id,
+                            producer_version, accounting_policy_version
+                         ) VALUES (
+                            datetime('now'), '[redacted:git]', 'hzr git', 300, 60, 240, 80.0, 4,
+                            '[redacted]', 'codex', 'hook_cli', 'estimated', 'optimized',
+                            'internal_transport', 'git', ?1, ?2, ?3, NULL,
+                            'hzr-core/0.12.2', ?4
+                         )",
+                        params![
+                            format!("cmd-{i}"),
+                            project_hash,
+                            long_scopes,
+                            CURRENT_ACCOUNTING_POLICY_VERSION,
+                        ],
+                    )
+                    .expect("insert legacy row");
+            }
+            // Сбрасываем маркер миграции, чтобы проверить повторную миграцию при открытии и compact().
+            ledger
+                .connection
+                .execute(
+                    "DELETE FROM hzr_migrations WHERE key = 'project_scopes_v1'",
+                    [],
+                )
+                .expect("reset migration flag");
+        }
+
+        // Снимаем агрегаты до миграции/компакции через read-only (таблица project_scopes уже есть,
+        // а у 400 строк scope_id IS NULL — работает fallback на commands.project_scope_hashes).
+        let before_stats = Ledger::stats_collection_read_only(
+            &path,
+            StatsQuery {
+                project_path: Some(parent_scope),
+                ..StatsQuery::default()
+            },
+        )
+        .expect("before stats");
+        let before_activity =
+            Ledger::project_activity_read_only(&path, parent_scope).expect("before activity");
+
+        // Открытие выполняет идемпотентную миграцию, compact() запускает WAL checkpoint + VACUUM.
+        let ledger = Ledger::open(&path).expect("reopen migrated ledger");
+        let report = ledger.compact().expect("compact ledger");
+        assert!(report.after_bytes > 0);
+
+        let after_stats = ledger
+            .stats_collection(StatsQuery {
+                project_path: Some(parent_scope),
+                ..StatsQuery::default()
+            })
+            .expect("after stats");
+        let after_activity = ledger
+            .project_activity(parent_scope)
+            .expect("after activity");
+
+        assert_eq!(before_stats.snapshot.efficiency.operations, 405);
+        assert_eq!(
+            after_stats.snapshot.efficiency.operations,
+            before_stats.snapshot.efficiency.operations
+        );
+        assert_eq!(
+            after_stats.snapshot.efficiency.baseline_tokens_estimated,
+            before_stats.snapshot.efficiency.baseline_tokens_estimated
+        );
+        assert_eq!(
+            after_stats.snapshot.efficiency.delivered_tokens_estimated,
+            before_stats.snapshot.efficiency.delivered_tokens_estimated
+        );
+        assert_eq!(
+            after_stats.snapshot.evasion.policy_attempts,
+            before_stats.snapshot.evasion.policy_attempts
+        );
+        assert_eq!(after_activity.operations, before_activity.operations);
+        assert_eq!(
+            after_activity.net_avoided_tokens_estimated,
+            before_activity.net_avoided_tokens_estimated
+        );
+
+        let remaining_denorm: i64 = ledger
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM commands WHERE project_scope_hashes != ''",
+                [],
+                |row| row.get(0),
+            )
+            .expect("remaining denormalized");
+        assert_eq!(remaining_denorm, 0);
+
+        // Проверяем прямой вызов compact() при наличии новых немигрированных строк.
+        let other_project = "/Users/dev/org/other-service";
+        let (other_hash, other_scopes) = super::project_hashes(other_project);
+        ledger
+            .connection
+            .execute(
+                "INSERT INTO commands (
+                    timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens,
+                    saved_tokens, savings_pct, exec_time_ms, project_path, agent,
+                    channel, measurement, route, accounting_stage, operation_family,
+                    command_hash, project_hash, project_scope_hashes, scope_id,
+                    producer_version, accounting_policy_version
+                 ) VALUES (
+                    datetime('now'), '[redacted:git]', 'hzr git', 200, 50, 150, 75.0, 2,
+                    '[redacted]', 'codex', 'hook_cli', 'estimated', 'optimized',
+                    'internal_transport', 'git', 'cmd-extra', ?1, ?2, NULL,
+                    'hzr-core/0.12.2', ?3
+                 )",
+                params![other_hash, other_scopes, CURRENT_ACCOUNTING_POLICY_VERSION],
+            )
+            .expect("insert extra unmigrated row");
+        let second_report = ledger.compact().expect("second compact");
+        assert_eq!(second_report.migrated_rows, 1);
     }
 }

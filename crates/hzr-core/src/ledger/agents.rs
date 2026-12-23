@@ -1563,7 +1563,7 @@ impl Ledger {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(LedgerError::Database)?;
         connection
-            .busy_timeout(std::time::Duration::from_millis(250))
+            .busy_timeout(std::time::Duration::from_secs(5))
             .map_err(LedgerError::Database)?;
         let present: i64 = connection
             .query_row(
@@ -1576,7 +1576,7 @@ impl Ledger {
         if present == 0 {
             return Ok(None);
         }
-        Ok(Some(Self { connection }))
+        Ok(Some(Self::from_read_only_connection(connection, path)))
     }
 
     /// Every source generation recorded for one enrolled project, newest first.

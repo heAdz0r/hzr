@@ -98,6 +98,15 @@ pub struct MemoryRecallResponse {
     pub count: usize,
     pub total_matches: usize,
     pub memories: Vec<MemoryRecord>,
+    /// Указывает, что ответ был усечён по лимиту токенов.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Идентификаторы пропущенных совпадений для точечного извлечения через `hzr memory get <id>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_ids: Vec<String>,
+    /// Оценка объёма возвращённого ответа в токенах.
+    #[serde(default)]
+    pub estimated_tokens: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

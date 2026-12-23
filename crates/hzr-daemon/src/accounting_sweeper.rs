@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::sync::watch;
+
 use hzr_core::{AccountingCoverageStore, AccountingReceiptContext, AccountingReceiptContextStore};
 use hzr_exec::{
     AccountingDrainStatus, AccountingEngineIdentityPolicy, accounting_lock_correlation,
@@ -538,7 +540,60 @@ fn quarantine_pending_journals(directory: &Path, correlation_id: &str) {
     }
 }
 
-pub async fn run(state: AppState) {
+/// Максимальный возраст карантинных `*.rejected` журналов (30 суток).
+pub(crate) const REJECTED_JOURNAL_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Удаляет устаревшие карантинные файлы `accounting-receipts-*.rejected` и
+/// `accounting-failures-*.rejected` старше `max_age`.
+pub(crate) fn cleanup_old_rejected_journals(data_root: &Path, max_age: Duration) -> usize {
+    let directory = data_root.join("fork");
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let is_rejected = (name.starts_with("accounting-receipts-")
+            || name.starts_with("accounting-failures-"))
+            && name.ends_with(".rejected");
+        if !is_rejected {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let expired = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if !expired {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(%error, journal = %path.display(), "expired rejected journal cleanup failed");
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "expired rejected accounting journals removed");
+    }
+    removed
+}
+
+/// Запускает цикл дренажа квитанций с корректной остановкой по сигналу `stop`,
+/// исключая прерывание в середине транзакции дренажа при завершении демона.
+pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     loop {
         // 0.8.3: one second while producers are active or receipts drained, otherwise idle.
         let delay = match sweep(&state).await {
@@ -551,7 +606,17 @@ pub async fn run(state: AppState) {
                 Duration::from_secs(1)
             }
         };
-        tokio::time::sleep(delay).await;
+        if *stop.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1205,5 +1270,41 @@ exit 64
             Some(engine_recorded),
             "a receipt that carries its own classification keeps it"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_old_rejected_journals_removes_only_expired_rejected_files() {
+        let directory = tempdir().expect("temporary directory");
+        let fork = directory.path().join("fork");
+        fs::create_dir_all(&fork).expect("fork directory");
+        let old_rejected =
+            fork.join("accounting-receipts-00000000000000000000000000000001.jsonl.rejected");
+        let fresh_rejected =
+            fork.join("accounting-receipts-00000000000000000000000000000002.jsonl.rejected");
+        let active_journal =
+            fork.join("accounting-receipts-00000000000000000000000000000003.jsonl");
+        for path in [&old_rejected, &fresh_rejected, &active_journal] {
+            fs::write(path, b"{}\n").expect("fixture file");
+        }
+        let expired = std::time::SystemTime::now()
+            - (super::REJECTED_JOURNAL_RETENTION + std::time::Duration::from_secs(60));
+        for path in [&old_rejected, &active_journal] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open")
+                .set_modified(expired)
+                .expect("age file");
+        }
+
+        let removed = super::cleanup_old_rejected_journals(
+            directory.path(),
+            super::REJECTED_JOURNAL_RETENTION,
+        );
+        assert_eq!(removed, 1);
+        assert!(!old_rejected.exists());
+        assert!(fresh_rejected.exists());
+        assert!(active_journal.exists());
     }
 }

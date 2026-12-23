@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
+use std::time::{Duration, SystemTime};
 
 use axum::{Json, extract::State};
 use hzr_exec::{ExecJobDelivery, ExecJobSnapshot, ExecJobState};
@@ -27,16 +27,32 @@ const MAX_JOB_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_JOB_MS: u64 = 30 * 60 * 1000;
 const MAX_ACTIVE_JOBS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const MAX_JOB_OUTPUT_BYTES: u64 = 2 * 64 * 1024 * 1024;
-const MAX_RECORDS: usize = 20_000;
+/// Ужесточённый лимит объёма хранилища `exec-jobs` (128 МиБ вместо 2 ГиБ).
+const MAX_STORE_BYTES: u64 = 128 * 1024 * 1024;
+/// Ужесточённый лимит числа незаархивированных JSON-записей (1 000 вместо 20 000).
+const MAX_RECORDS: usize = 1_000;
 const DEFAULT_OUTPUT_BYTES: u64 = 64 * 1024;
+/// Файл-маркер, подтверждающий, что активные задачи отслеживаются через `<id>.running`.
+const RUNNING_MARKERS_FLAG: &str = "running-markers-v1";
+/// Верхняя граница размера JSON-файла в состоянии `running` (без `outcome` и `error`).
+const MAX_LEGACY_RUNNING_JSON_BYTES: u64 = 8 * 1024;
+
+/// Кэш объёма хранилища `exec-jobs` в памяти для O(1)-проверки квоты на каждом `hzr exec run`.
+#[derive(Default)]
+pub(super) struct UsageCache {
+    pub(super) bytes: u64,
+    pub(super) record_count: usize,
+    pub(super) dir_mtime: Option<SystemTime>,
+    pub(super) valid: bool,
+}
 
 #[derive(Clone)]
 pub(crate) struct ExecJobs {
     directory: PathBuf,
     receipts: receipts::ReceiptStore,
     active: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Защищает кэш объёма диска и сериализует операции проверки квоты, записи и компакции.
+    store_cache: Arc<StdMutex<UsageCache>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,15 +84,52 @@ impl ExecJobs {
             directory,
             receipts,
             active: Arc::default(),
+            store_cache: Arc::new(StdMutex::new(UsageCache::default())),
         };
-        // Daemon lifetime ownership is acquired before initialization. Never replay a
-        // persisted running command: an abrupt death leaves its side effects unknown.
+        // На старте не десериализуем тысячи завершённых JSON-файлов:
+        // если маркеры `<id>.running` активны, проверяем только помеченные задачи;
+        // при первом запуске после обновления быстро фильтруем кандидатов по размеру и сырому паттерну.
+        let markers_flag = jobs.directory.join(RUNNING_MARKERS_FLAG);
+        let markers_active = markers_flag.is_file();
+        let mut running_marker_ids = Vec::new();
+        let mut legacy_running_candidates = Vec::new();
         for entry in fs::read_dir(&jobs.directory)? {
             let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("running") => {
+                    if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) {
+                        running_marker_ids.push(id.to_owned());
+                    }
+                }
+                Some("json") if !markers_active => {
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if metadata.file_type().is_file()
+                        && metadata.len() <= MAX_LEGACY_RUNNING_JSON_BYTES
+                    {
+                        legacy_running_candidates.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in running_marker_ids {
+            let marker_path = jobs.running_marker_path(&id);
+            if let Ok(record_path) = jobs.path(&id) {
+                match jobs.read_full_record(&record_path) {
+                    Ok(mut record) if record.snapshot.state == ExecJobState::Running => {
+                        record.snapshot.state = ExecJobState::Interrupted;
+                        record.snapshot.revision += 1;
+                        jobs.write_record(&record)?;
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let _ = fs::remove_file(marker_path);
+        }
+        for path in legacy_running_candidates {
+            if file_contains_running_state(&path)? {
                 let mut record = jobs.read_full_record(&path)?;
                 if record.snapshot.state == ExecJobState::Running {
                     record.snapshot.state = ExecJobState::Interrupted;
@@ -85,8 +138,24 @@ impl ExecJobs {
                 }
             }
         }
+        if !markers_active {
+            write_private_marker(&markers_flag)?;
+            #[cfg(unix)]
+            fs::File::open(&jobs.directory)?.sync_all()?;
+        }
         jobs.recover_compaction()?;
+        jobs.refresh_usage_cache()?;
         Ok(jobs)
+    }
+
+    pub(super) fn lock_cache(&self) -> StdMutexGuard<'_, UsageCache> {
+        self.store_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn running_marker_path(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.running"))
     }
 
     fn path(&self, id: &str) -> Result<PathBuf, ApiError> {
@@ -171,18 +240,40 @@ impl ExecJobs {
                 "execution record exceeds durable limit",
             ));
         }
+        let target = self
+            .directory
+            .join(format!("{}.json", record.snapshot.operation_id));
+        let marker = self.running_marker_path(&record.snapshot.operation_id);
+        let new_len = bytes.len() as u64 + 1;
+        let mut cache = self.lock_cache();
+        let old_len = match fs::symlink_metadata(&target) {
+            Ok(metadata) => Some(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
         let mut temporary = NamedTempFile::new_in(&self.directory)?;
         temporary.write_all(&bytes)?;
         temporary.write_all(b"\n")?;
         temporary.as_file().sync_all()?;
-        temporary
-            .persist(
-                self.directory
-                    .join(format!("{}.json", record.snapshot.operation_id)),
-            )
-            .map_err(|error| error.error)?;
+        temporary.persist(&target).map_err(|error| error.error)?;
+        // Поддерживаем лёгкий маркер `<id>.running` для мгновенного старта демона.
+        if record.snapshot.state == ExecJobState::Running {
+            write_private_marker(&marker)?;
+        } else {
+            let _ = fs::remove_file(&marker);
+        }
         #[cfg(unix)]
         fs::File::open(&self.directory)?.sync_all()?;
+        if cache.valid {
+            if old_len.is_none() {
+                cache.record_count = cache.record_count.saturating_add(1);
+            }
+            cache.bytes = cache
+                .bytes
+                .saturating_sub(old_len.unwrap_or(0))
+                .saturating_add(new_len);
+            cache.dir_mtime = dir_mtime(&self.directory);
+        }
         Ok(())
     }
 
@@ -347,6 +438,7 @@ pub(crate) async fn start(
             // The previous running record remains durable and must not be replayed.
             tracing::error!(%error, operation_id = %request.operation_id, "execution completion persistence failed");
         }
+        executing_jobs.note_output_directory(&request.operation_id);
         active.remove(&request.operation_id);
     });
     Ok(Json(snapshot))
@@ -474,4 +566,47 @@ pub(crate) async fn cancel(
         }),
     )
     .await
+}
+
+/// Читает `mtime` каталога для быстрой O(1)-проверки отсутствия внешних изменений.
+pub(super) fn dir_mtime(directory: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(directory)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+}
+
+/// Быстро проверяет, содержит ли небольшой legacy JSON-файл маркер `"state":"running"`.
+fn file_contains_running_state(path: &Path) -> io::Result<bool> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LEGACY_RUNNING_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes
+        .windows(17)
+        .any(|window| window == br#""state":"running""#))
+}
+
+/// Атомарно создаёт приватный маркерный файл (0600 на Unix).
+fn write_private_marker(path: &Path) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.sync_all()
 }

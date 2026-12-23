@@ -185,6 +185,11 @@ pub struct ContextPlanApiResponse {
     pub planner: Option<ForkPlannerMetadata>,
 }
 
+/// Дефолтный лимит оценочных токенов для `memory_recall`.
+pub const DEFAULT_MEMORY_RECALL_MAX_TOKENS: usize = 4_000;
+/// Жёсткий верхний потолок оценочных токенов для `memory_recall`.
+pub const HARD_MAX_MEMORY_RECALL_MAX_TOKENS: usize = 16_000;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryRecallApiRequest {
@@ -200,6 +205,9 @@ pub struct MemoryRecallApiRequest {
     /// agent sees standing preferences alongside this repository's history.
     #[serde(default)]
     pub scope: MemoryScopeSelector,
+    /// Жёсткий бюджет оценочных токенов ответа (по умолчанию 4 000, потолок 16 000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
 }
 
 /// Wire form of the memory namespace. Kept in the protocol rather than inferred, so a
@@ -1640,6 +1648,14 @@ mod tests {
             )
             .is_err()
         );
+        let default_recall: MemoryRecallApiRequest =
+            serde_json::from_str(r#"{"workspace":"/repo","query":"decision"}"#)
+                .expect("recall without max_tokens parses");
+        assert_eq!(default_recall.max_tokens, None);
+        let budgeted_recall: MemoryRecallApiRequest =
+            serde_json::from_str(r#"{"workspace":"/repo","query":"decision","max_tokens":2048}"#)
+                .expect("recall with max_tokens parses");
+        assert_eq!(budgeted_recall.max_tokens, Some(2048));
     }
 
     #[test]

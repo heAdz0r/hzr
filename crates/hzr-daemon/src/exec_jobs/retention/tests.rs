@@ -439,3 +439,55 @@ fn active_completion_reservations_and_private_registry_quota_are_preserved() {
         .expect("receipt table");
     assert_eq!(count, 0);
 }
+
+#[tokio::test]
+async fn background_compaction_archives_old_terminal_records_and_keeps_recent_ones() {
+    let (directory, state) = fixture().await;
+    let old_cmd = request(&directory, "printf old");
+    let recent_cmd = request(&directory, "printf recent");
+    for cmd in [&old_cmd, &recent_cmd] {
+        let _ = start(State(state.clone()), Json(cmd.clone()))
+            .await
+            .expect("start");
+        let _ = wait(State(state.clone()), Json(poll(cmd)))
+            .await
+            .expect("complete");
+    }
+    let old_path = state
+        .exec_jobs
+        .path(&old_cmd.operation_id)
+        .expect("old path");
+    fs::File::options()
+        .write(true)
+        .open(&old_path)
+        .expect("open old record")
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .expect("age old record");
+
+    let compacted = state
+        .exec_jobs
+        .compact_expired(&state.approvals)
+        .await
+        .expect("compact expired");
+    assert_eq!(compacted, 1);
+    assert!(
+        !old_path.exists(),
+        "expired record unlinked after receipt commit"
+    );
+    assert!(
+        state
+            .exec_jobs
+            .path(&recent_cmd.operation_id)
+            .expect("recent path")
+            .exists(),
+        "recent record preserved during grace period"
+    );
+    assert!(
+        state
+            .exec_jobs
+            .receipts
+            .read(&old_cmd.operation_id)
+            .expect("receipt lookup")
+            .is_some()
+    );
+}

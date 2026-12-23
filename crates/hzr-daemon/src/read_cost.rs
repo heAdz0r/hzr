@@ -37,9 +37,7 @@ fn advice_costs(advice: &mut ReadCostAdvice, selected: u64, full: u64, envelope:
     advice.produced_tokens_estimated = 0;
     advice.full_result_tokens_estimated = 0;
     loop {
-        let overhead = serde_json::to_vec(advice)
-            .expect("scalar read advice is serializable")
-            .len() as u64
+        let overhead = serde_json::to_vec(advice).map_or(0, |bytes| bytes.len() as u64)
             + "\"cost_advice\":,".len() as u64
             + envelope;
         let produced = prior.saturating_add(selected.saturating_add(overhead).div_ceil(4));
@@ -63,9 +61,7 @@ impl ReadCosts {
         full_source_json_bytes: u64,
         envelope_bytes: u64,
     ) -> ReadCostAdvice {
-        let selected_bytes = serde_json::to_vec(file)
-            .expect("read result is serializable")
-            .len() as u64;
+        let selected_bytes = serde_json::to_vec(file).map_or(0, |bytes| bytes.len() as u64);
         let mut full_file = file.clone();
         full_file.from = 1;
         full_file.to = file.total_lines;
@@ -73,9 +69,8 @@ impl ReadCosts {
         full_file.complete = true;
         full_file.content.clear();
         full_file.cost_advice = None;
-        let full_bytes = (serde_json::to_vec(&full_file)
-            .expect("read result is serializable")
-            .len() as u64)
+        let full_bytes = serde_json::to_vec(&full_file)
+            .map_or(0, |bytes| bytes.len() as u64)
             .saturating_add(full_source_json_bytes);
 
         let mut hash = Sha256::new();

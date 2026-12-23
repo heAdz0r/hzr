@@ -51,6 +51,7 @@ impl Ledger {
         session: Option<(&str, &str)>,
     ) -> Result<DeliverySummary, LedgerError> {
         let policy = accounting_policy_predicate(include_legacy);
+        let scope_expr = self.commands_scope_hashes_expr();
         let sql = format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN accounting_stage IN ('final_delivery', 'standalone_delivery')
@@ -61,7 +62,7 @@ impl Ledger {
                     ('internal_transport', 'final_delivery', 'standalone_delivery', 'control_plane')
                     THEN 1 ELSE 0 END), 0)
              FROM commands WHERE ({policy})
-                AND (?1 IS NULL OR instr('|' || project_scope_hashes || '|', '|' || ?1 || '|') > 0)
+                AND (?1 IS NULL OR instr('|' || {scope_expr} || '|', '|' || ?1 || '|') > 0)
                 AND (?2 IS NULL OR CAST(strftime('%s', timestamp) AS INTEGER) >= ?2)
                 AND (?3 IS NULL OR session_hash IN (?3, ?4))"
         );

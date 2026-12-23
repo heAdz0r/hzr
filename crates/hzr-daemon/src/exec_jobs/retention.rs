@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    ExecJobState, ExecJobs, JobRecord, MAX_JOB_OUTPUT_BYTES, MAX_RECORD_BYTES, MAX_RECORDS,
-    MAX_STORE_BYTES,
+    ExecJobState, ExecJobs, JobRecord, MAX_RECORD_BYTES, MAX_RECORDS, MAX_STORE_BYTES, UsageCache,
+    dir_mtime,
 };
 use crate::approval::ApprovalStore;
 use crate::error::ApiError;
@@ -13,7 +13,8 @@ use crate::error::ApiError;
 #[cfg(all(test, unix))]
 mod tests;
 
-const KEEP_RECENT_RECORDS: usize = 1000;
+/// Число недавних завершённых записей, сохраняемых на диске при компакции по количеству.
+const KEEP_RECENT_RECORDS: usize = 200;
 // Approval capabilities expire after five minutes. Also leave slow result consumers a grace period.
 const RESULT_GRACE: Duration = Duration::from_secs(60 * 60);
 const COMPACTION_BATCH: usize = 256;
@@ -29,7 +30,50 @@ impl Usage {
     }
 }
 
+impl UsageCache {
+    fn fits(&self, reserved: u64) -> bool {
+        self.record_count < MAX_RECORDS && self.bytes.saturating_add(reserved) <= MAX_STORE_BYTES
+    }
+}
+
 impl ExecJobs {
+    /// Инициализирует или обновляет кэш объёма диска однократным проходом по каталогу.
+    pub(super) fn refresh_usage_cache(&self) -> io::Result<()> {
+        let mut cache = self.lock_cache();
+        let usage = self.usage()?;
+        cache.bytes = usage.bytes;
+        cache.record_count = usage.records.len();
+        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.valid = true;
+        Ok(())
+    }
+
+    /// Учитывает размер каталога сброшенного вывода `<id>.output` за O(1) после завершения задачи.
+    pub(super) fn note_output_directory(&self, id: &str) {
+        let output_dir = self.directory.join(format!("{id}.output"));
+        let Ok(metadata) = fs::symlink_metadata(&output_dir) else {
+            return;
+        };
+        if !metadata.file_type().is_dir() {
+            return;
+        }
+        let mut output_bytes = 0_u64;
+        if let Ok(entries) = fs::read_dir(&output_dir) {
+            for entry in entries.flatten() {
+                if let Ok(child_meta) = fs::symlink_metadata(entry.path()) {
+                    if child_meta.file_type().is_file() {
+                        output_bytes = output_bytes.saturating_add(child_meta.len());
+                    }
+                }
+            }
+        }
+        let mut cache = self.lock_cache();
+        if cache.valid {
+            cache.bytes = cache.bytes.saturating_add(output_bytes);
+            cache.dir_mtime = dir_mtime(&self.directory);
+        }
+    }
+
     fn usage(&self) -> io::Result<Usage> {
         let mut usage = Usage {
             bytes: 0,
@@ -69,12 +113,25 @@ impl ExecJobs {
         active_count: usize,
         approvals: &ApprovalStore,
     ) -> Result<(), ApiError> {
-        // Retain the existing worst-case reservation for each active completion and its output.
-        let reserved =
-            (active_count as u64 + 1).saturating_mul(MAX_RECORD_BYTES + MAX_JOB_OUTPUT_BYTES);
+        // Резервируем худший размер записи на каждую активную задачу под 128 МиБ квотой.
+        let reserved = (active_count as u64 + 1).saturating_mul(MAX_RECORD_BYTES);
+        let mut cache = self.lock_cache();
+        let current_mtime = dir_mtime(&self.directory);
+        // Быстрый путь O(1): каталог не менялся извне и кэш подтверждает наличие квоты.
+        if cache.valid
+            && cache.dir_mtime.is_some()
+            && cache.dir_mtime == current_mtime
+            && cache.fits(reserved)
+        {
+            return Ok(());
+        }
         let mut usage = self
             .usage()
             .map_err(|error| ApiError::internal(error.to_string()))?;
+        cache.bytes = usage.bytes;
+        cache.record_count = usage.records.len();
+        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.valid = true;
         if usage.fits(reserved) {
             return Ok(());
         }
@@ -121,7 +178,7 @@ impl ExecJobs {
             ).payload());
             batch.push(record);
             if batch.len() == COMPACTION_BATCH {
-                self.compact(&batch).map_err(|error| {
+                self.compact_unlocked(&batch).map_err(|error| {
                     ApiError::service(
                         "execution_receipt_storage",
                         format!("execution receipts could not be retained safely: {error}"),
@@ -129,18 +186,19 @@ impl ExecJobs {
                     )
                 })?;
                 batch.clear();
-                if byte_pressure
-                    && self
-                        .usage()
-                        .map_err(|error| ApiError::internal(error.to_string()))?
-                        .fits(reserved)
-                {
+                let refreshed = self
+                    .usage()
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                cache.bytes = refreshed.bytes;
+                cache.record_count = refreshed.records.len();
+                cache.dir_mtime = dir_mtime(&self.directory);
+                if byte_pressure && refreshed.fits(reserved) {
                     break;
                 }
             }
         }
         if !batch.is_empty() {
-            self.compact(&batch).map_err(|error| {
+            self.compact_unlocked(&batch).map_err(|error| {
                 ApiError::service(
                     "execution_receipt_storage",
                     format!("execution receipts could not be retained safely: {error}"),
@@ -148,11 +206,14 @@ impl ExecJobs {
                 )
             })?;
         }
-        if !self
+        let final_usage = self
             .usage()
-            .map_err(|error| ApiError::internal(error.to_string()))?
-            .fits(reserved)
-        {
+            .map_err(|error| ApiError::internal(error.to_string()))?;
+        cache.bytes = final_usage.bytes;
+        cache.record_count = final_usage.records.len();
+        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.valid = true;
+        if !final_usage.fits(reserved) {
             return Err(ApiError::service(
                 "execution_store_capacity",
                 "execution storage is reserved by active or recent results; retry after the one-hour result grace period; replay receipts are never discarded",
@@ -162,14 +223,123 @@ impl ExecJobs {
         Ok(())
     }
 
+    /// Фоновая периодическая компакция всех завершённых задач старше `RESULT_GRACE` (1 ч)
+    /// в `replay.sqlite`, выполняемая порциями без длительной блокировки новых команд.
+    pub(crate) async fn compact_expired(
+        &self,
+        approvals: &ApprovalStore,
+    ) -> Result<usize, ApiError> {
+        let mut total_compacted = 0_usize;
+        let oldest = SystemTime::now()
+            .checked_sub(RESULT_GRACE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        loop {
+            let compacted_in_batch = {
+                // Строгий порядок блокировок: `active` -> `store_cache`, чтобы исключить deadlock
+                // и не удалить `.output` во время чтения `read_output`.
+                let active = self.active.lock().await;
+                let mut cache = self.lock_cache();
+                let mut usage = self
+                    .usage()
+                    .map_err(|error| ApiError::internal(error.to_string()))?;
+                usage.records.sort_unstable();
+                let mut batch = Vec::new();
+                for (modified, path) in &usage.records {
+                    if *modified > oldest {
+                        break;
+                    }
+                    let mut record = match self.read_full_record(path) {
+                        Ok(record) => record,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(ApiError::internal(error.to_string())),
+                    };
+                    if record.snapshot.state == ExecJobState::Running
+                        || active.contains_key(&record.snapshot.operation_id)
+                    {
+                        continue;
+                    }
+                    if let Some(hzr_exec::ExecutionOutcome::NotStarted {
+                        disposition:
+                            hzr_exec::NotStarted::ApprovalRequired {
+                                decision_id: Some(id),
+                                ..
+                            },
+                    }) = record.snapshot.outcome.as_ref()
+                    {
+                        if approvals.is_pending(id) {
+                            continue;
+                        }
+                    }
+                    record.snapshot.outcome = None;
+                    record.snapshot.delivery = None;
+                    record.snapshot.revision = record.snapshot.revision.saturating_add(1);
+                    record.snapshot.error = Some(
+                        ApiError::service(
+                            "execution_result_expired",
+                            "old execution result was reclaimed; this operation ID remains bound and will not execute again",
+                            false,
+                        )
+                        .payload(),
+                    );
+                    batch.push(record);
+                    if batch.len() == COMPACTION_BATCH {
+                        break;
+                    }
+                }
+                let batch_len = batch.len();
+                if batch_len > 0 {
+                    self.compact_unlocked(&batch).map_err(|error| {
+                        ApiError::service(
+                            "execution_receipt_storage",
+                            format!("execution receipts could not be retained safely: {error}"),
+                            false,
+                        )
+                    })?;
+                    let refreshed = self
+                        .usage()
+                        .map_err(|error| ApiError::internal(error.to_string()))?;
+                    cache.bytes = refreshed.bytes;
+                    cache.record_count = refreshed.records.len();
+                    cache.dir_mtime = dir_mtime(&self.directory);
+                    cache.valid = true;
+                } else {
+                    cache.bytes = usage.bytes;
+                    cache.record_count = usage.records.len();
+                    cache.dir_mtime = dir_mtime(&self.directory);
+                    cache.valid = true;
+                }
+                batch_len
+            };
+            total_compacted = total_compacted.saturating_add(compacted_in_batch);
+            if compacted_in_batch < COMPACTION_BATCH {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(total_compacted)
+    }
+
+    #[cfg(test)]
     fn compact(&self, records: &[JobRecord]) -> io::Result<()> {
+        let mut cache = self.lock_cache();
+        self.compact_unlocked(records)?;
+        cache.valid = false;
+        Ok(())
+    }
+
+    fn compact_unlocked(&self, records: &[JobRecord]) -> io::Result<()> {
         // The SQLite EXTRA-synchronous commit must precede every payload unlink.
         self.receipts.store(records)?;
         for record in records {
             let path = self
                 .path(&record.snapshot.operation_id)
                 .map_err(|_| io::Error::other("invalid execution operation identity"))?;
-            fs::remove_file(path)?;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let _ = fs::remove_file(self.running_marker_path(&record.snapshot.operation_id));
             self.remove_output(&record.snapshot.operation_id)?;
         }
         #[cfg(unix)]

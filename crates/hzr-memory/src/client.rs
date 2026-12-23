@@ -1,11 +1,20 @@
 use std::fmt;
 use std::process::{Output, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+
+/// Предел чтения stdout CLI-команды ICM для защиты от неконтролируемого роста памяти.
+const CLI_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+/// Предел чтения stderr CLI-команды ICM.
+const CLI_STDERR_LIMIT: usize = 64 * 1024;
+/// Таймаут принудительного завершения и сбора дочернего процесса после таймаута/ошибки.
+const CLI_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::circuit::{CircuitBreaker, CircuitSnapshot};
 use crate::config::IcmConfig;
@@ -397,6 +406,8 @@ impl IcmClient {
             .arg("--db")
             .arg(&self.layout.database)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if !self.config.embeddings {
             command.arg("--no-embeddings");
@@ -405,16 +416,68 @@ impl IcmClient {
     }
 
     async fn run_cli(&self, operation: &'static str, mut command: Command) -> Result<Output> {
-        let output = tokio::time::timeout(self.config.cli_timeout, command.output())
-            .await
-            .map_err(|_| MemoryError::CliTimeout {
-                operation,
-                timeout: self.config.cli_timeout,
-            })?
+        let mut child = command
+            .spawn()
             .map_err(|source| MemoryError::BinaryUnavailable {
                 executable: self.config.executable.clone(),
                 source,
             })?;
+        // Явно читаем ограниченные потоки и гарантируем kill+wait при таймауте,
+        // чтобы не оставлять зомби-процессы и открытые файловые дескрипторы.
+        let run = async {
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let read_stdout = async {
+                let mut buffer = Vec::new();
+                if let Some(pipe) = stdout_pipe {
+                    pipe.take(CLI_STDOUT_LIMIT as u64 + 1)
+                        .read_to_end(&mut buffer)
+                        .await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buffer)
+            };
+            let read_stderr = async {
+                let mut buffer = Vec::new();
+                if let Some(pipe) = stderr_pipe {
+                    pipe.take(CLI_STDERR_LIMIT as u64 + 1)
+                        .read_to_end(&mut buffer)
+                        .await?;
+                }
+                Ok::<Vec<u8>, std::io::Error>(buffer)
+            };
+            let (stdout, stderr) = tokio::try_join!(read_stdout, read_stderr)?;
+            let status = child.wait().await?;
+            Ok::<Output, std::io::Error>(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+        let output = match tokio::time::timeout(self.config.cli_timeout, run).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(source)) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(CLI_REAP_TIMEOUT, child.wait()).await;
+                return Err(MemoryError::BinaryUnavailable {
+                    executable: self.config.executable.clone(),
+                    source,
+                });
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(CLI_REAP_TIMEOUT, child.wait()).await;
+                return Err(MemoryError::CliTimeout {
+                    operation,
+                    timeout: self.config.cli_timeout,
+                });
+            }
+        };
+        if output.stdout.len() > CLI_STDOUT_LIMIT {
+            return Err(MemoryError::ResponseTooLarge {
+                operation,
+                limit: CLI_STDOUT_LIMIT,
+            });
+        }
         if !output.status.success() {
             return Err(MemoryError::CliFailed {
                 operation,

@@ -274,9 +274,13 @@ impl AgentObserver {
         *self.inner.enrollments.write().await = enrollments;
         let mut runtime = self.inner.runtime.write().await;
         runtime.retain(|path, _| active.contains(path));
-        for path in active {
-            runtime.entry(path).or_default().state = AgentIntegrationState::Connecting;
+        for path in &active {
+            runtime.entry(path.clone()).or_default().state = AgentIntegrationState::Connecting;
         }
+        drop(runtime);
+        // Очищаем неиспользуемые проектные блокировки отозванных проектов, чтобы карта не росла бесконечно.
+        let mut locks = self.inner.project_locks.lock().await;
+        locks.retain(|path, lock| active.contains(path) || Arc::strong_count(lock) > 1);
     }
 
     pub fn resume(&self) {
@@ -321,6 +325,18 @@ impl AgentObserver {
 
     /// Run one bounded observation cycle for one enrolled project.
     pub async fn observe_once(&self, project_path: &Path) -> ObservationOutcome {
+        // Проверяем регистрацию проекта ДО добавления в `project_locks`, чтобы произвольные пути не утекали в карту.
+        let enrollments = self.inner.enrollments.read().await.clone();
+        let Some(project) = enrollments
+            .find(project_path)
+            .filter(|project| project.enabled && enrollments.enabled)
+            .cloned()
+        else {
+            return ObservationOutcome {
+                state: AgentIntegrationState::Disabled,
+                ..Default::default()
+            };
+        };
         let project_lock = self
             .inner
             .project_locks
@@ -333,17 +349,6 @@ impl AgentObserver {
             return ObservationOutcome {
                 state: AgentIntegrationState::Connecting,
                 error_code: Some("observation_in_progress".into()),
-                ..Default::default()
-            };
-        };
-        let enrollments = self.inner.enrollments.read().await.clone();
-        let Some(project) = enrollments
-            .find(project_path)
-            .filter(|project| project.enabled && enrollments.enabled)
-            .cloned()
-        else {
-            return ObservationOutcome {
-                state: AgentIntegrationState::Disabled,
                 ..Default::default()
             };
         };

@@ -537,6 +537,27 @@ fn load_and_reconcile_durable_records(
     })
 }
 
+/// Очищает просроченные резервирования `Reserved` из памяти и с диска,
+/// не затрагивая `Executing` (неизвестное состояние выполнения требует явной сверки).
+fn prune_expired_reserved_fidelity(
+    pending: &mut HashMap<String, HashMap<String, PendingFidelity>>,
+    directory: &Path,
+) {
+    let now = unix_time_ms();
+    let ttl_ms = RESERVED_FIDELITY_TTL.as_millis() as u64;
+    pending.retain(|_, session| {
+        session.retain(|reservation_id, entry| {
+            let expired = entry.state == PendingFidelityState::Reserved
+                && now.saturating_sub(entry.created_at_unix_ms) >= ttl_ms;
+            if expired {
+                let _ = remove_durable_record(&durable_record_path(directory, reservation_id));
+            }
+            !expired
+        });
+        !session.is_empty()
+    });
+}
+
 fn write_operation(ledger: &Ledger, record: &OperationRecord) -> Result<(), LedgerError> {
     ledger.record_operation_attributed_with_detail(
         &record.original_command,
@@ -737,6 +758,10 @@ impl LedgerWriter {
                             allowance,
                             reply,
                         } => {
+                            prune_expired_reserved_fidelity(
+                                &mut pending_fidelity,
+                                &actor_pending_directory,
+                            );
                             let _ =
                                 reply.send(ledger.fidelity_session_usage(&session_id, allowance));
                         }
@@ -749,6 +774,10 @@ impl LedgerWriter {
                             override_budget,
                             reply,
                         } => {
+                            prune_expired_reserved_fidelity(
+                                &mut pending_fidelity,
+                                &actor_pending_directory,
+                            );
                             let result = if fidelity_blocked {
                                 Err(LedgerWriterError::Durability(
                                     "fidelity pending records require repair; run `hzr doctor`"
@@ -919,15 +948,18 @@ impl LedgerWriter {
                                     detail: "injected fidelity accounting failure".into(),
                                     incident_persisted: true,
                                 })
-                            } else {
+                            } else if let Some(operation) = durable_operation.as_ref() {
                                 ledger
-                                    .record_privacy_safe_fidelity_operation(
-                                        durable_operation.as_ref().expect("persisted operation"),
-                                    )
+                                    .record_privacy_safe_fidelity_operation(operation)
                                     .map_err(|error| LedgerWriterError::AccountingIncomplete {
                                         detail: error.to_string(),
                                         incident_persisted: true,
                                     })
+                            } else {
+                                Err(LedgerWriterError::AccountingIncomplete {
+                                    detail: "missing privacy-safe fidelity operation payload".into(),
+                                    incident_persisted: false,
+                                })
                             };
                             let result = result.and_then(|()| {
                                 remove_durable_record(&durable_path).map_err(|error| {

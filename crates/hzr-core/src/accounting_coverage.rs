@@ -701,6 +701,10 @@ impl AccountingCoverageStore {
         temporary
             .persist(&self.state_path)
             .map_err(|error| self.io(error.error))?;
+        #[cfg(unix)]
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
         Ok(())
     }
 
@@ -752,6 +756,10 @@ fn write_context(
     temporary
         .persist(path)
         .map_err(|error| context_io(path, error.error))?;
+    #[cfg(unix)]
+    if let Ok(directory) = fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 

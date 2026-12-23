@@ -234,23 +234,96 @@ where
     let address = listener.local_addr().map_err(DaemonError::Io)?;
     eprintln!("hzrd listening on {address}; index coordinators start on demand");
     let state = AppState::initialize(config).await?;
-    let accounting_task = tokio::spawn(crate::accounting_sweeper::run(state.clone()));
+    let (background_stop_tx, background_stop_rx) = tokio::sync::watch::channel(false);
+    let accounting_task = tokio::spawn(crate::accounting_sweeper::run(
+        state.clone(),
+        background_stop_rx.clone(),
+    ));
+    let maintenance_task =
+        tokio::spawn(run_periodic_maintenance(state.clone(), background_stop_rx));
     let shutdown_state = state.clone();
     let serve_result = axum::serve(listener, router(state, token))
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(DaemonError::Io);
     shutdown_state.exec_jobs.shutdown().await;
+    let _ = background_stop_tx.send(true);
+    // Дожидаемся аккуратного завершения фоновых задач без прерывания посреди дренажа или компакции.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), accounting_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("accounting sweeper did not stop within shutdown grace");
+    }
+    if tokio::time::timeout(std::time::Duration::from_secs(5), maintenance_task)
+        .await
+        .is_err()
+    {
+        tracing::warn!("periodic maintenance did not stop within shutdown grace");
+    }
+    // Финальный дренаж квитанций после остановки всех активных exec-задач.
+    if let Err(error) = crate::accounting_sweeper::sweep(&shutdown_state).await {
+        tracing::warn!(%error, "final accounting receipt sweep failed during shutdown");
+    }
     stop_agent_observation(&shutdown_state).await; // 0.8.7
     let (memory_stop, context_stop) = tokio::join!(
         stop_memory_supervision(&shutdown_state),
         stop_index_maintenance(&shutdown_state)
     );
-    accounting_task.abort();
-    let _ = accounting_task.await;
     serve_result?;
     memory_stop.map_err(DaemonError::Memory)?;
     context_stop.map_err(DaemonError::Context)
+}
+
+/// Задержка первого прохода фонового обслуживания после старта демона.
+const INITIAL_MAINTENANCE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Интервал периодического фонового обслуживания `exec-jobs` и карантинных журналов (10 минут).
+const PERIODIC_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Периодическая фоновая очистка: компактирует завершённые `exec-jobs` старше 1 часа
+/// в `replay.sqlite` и удаляет осиротевшие `*.rejected` журналы старше 30 дней.
+async fn run_periodic_maintenance(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut delay = INITIAL_MAINTENANCE_DELAY;
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    return;
+                }
+            }
+        }
+        if *stop.borrow() {
+            return;
+        }
+        match state.exec_jobs.compact_expired(&state.approvals).await {
+            Ok(compacted) if compacted > 0 => {
+                tracing::info!(
+                    compacted,
+                    "compacted expired exec-job records into replay.sqlite"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    code = error.payload().code,
+                    "periodic exec-jobs compaction failed"
+                );
+            }
+        }
+        let data_dir = state.config.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::accounting_sweeper::cleanup_old_rejected_journals(
+                &data_dir,
+                crate::accounting_sweeper::REJECTED_JOURNAL_RETENTION,
+            )
+        })
+        .await;
+        delay = PERIODIC_MAINTENANCE_INTERVAL;
+    }
 }
 
 #[cfg(test)]
@@ -2031,5 +2104,163 @@ exit 64
                     })
                 })
         );
+    }
+
+    #[tokio::test]
+    async fn memory_recall_enforces_token_budget_and_rejects_zero_budget() {
+        use axum::Json as AxumJson;
+        use axum::routing::post;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let workspace_root = directory.path().join("workspace");
+        let mut config = Config {
+            data_dir: directory.path().join("data"),
+            ..Config::default()
+        };
+        config.engines.auto_start_icm = false;
+        config.engines.directory = Some(directory.path().join("missing-engines"));
+        let _worktree_id = register_test_workspace(&config, &workspace_root).await;
+        let state = AppState::initialize(config)
+            .await
+            .expect("test state initializes");
+        let icm_addr = state
+            .memory
+            .client()
+            .endpoint()
+            .trim_start_matches("http://")
+            .to_owned();
+        let mock_icm = axum::Router::new().route(
+            "/recall",
+            post(move |AxumJson(payload): AxumJson<Value>| async move {
+                let project = payload
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let topic =
+                    hzr_memory::namespaced_topic("architecture", project).expect("project topic");
+                let record = |id: &str, ch: &str| {
+                    serde_json::json!({
+                        "score": 0.9,
+                        "id": id,
+                        "created_at": "2026-12-23T00:00:00Z",
+                        "updated_at": "2026-12-23T00:00:00Z",
+                        "last_accessed": "2026-12-23T00:00:00Z",
+                        "access_count": 1,
+                        "weight": 1.0,
+                        "topic": topic,
+                        "summary": ch.repeat(15_000),
+                        "raw_excerpt": null,
+                        "keywords": ["budget"],
+                        "importance": "high",
+                        "source": {"type": "manual"},
+                        "related_ids": [],
+                        "scope": "project"
+                    })
+                };
+                AxumJson(serde_json::json!([
+                    record("mem-1", "a"),
+                    record("mem-2", "b"),
+                    record("mem-3", "c")
+                ]))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(&icm_addr)
+            .await
+            .expect("bind mock icm");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_icm).await;
+        });
+
+        let token = AuthToken::new(TOKEN.to_owned()).expect("test token");
+        let app = router(state, token);
+
+        // 1. max_tokens = 0 отклоняется с HTTP 400.
+        let zero_body = serde_json::json!({
+            "workspace": workspace_root,
+            "query": "budget",
+            "scope": "project",
+            "max_tokens": 0
+        });
+        let zero_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/memory/recall")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(zero_body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(zero_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. По умолчанию бюджет ограничен 4 000 токенами: возвращается 1 запись + omitted_ids.
+        let default_body = serde_json::json!({
+            "workspace": workspace_root,
+            "query": "budget",
+            "scope": "project",
+            "limit": 10
+        });
+        let default_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/memory/recall")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(default_body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(default_resp.status(), StatusCode::OK);
+        let payload: hzr_memory::MemoryRecallResponse = serde_json::from_slice(
+            &to_bytes(default_resp.into_body(), 1_048_576)
+                .await
+                .expect("body"),
+        )
+        .expect("recall JSON");
+        assert_eq!(payload.count, 1);
+        assert_eq!(payload.total_matches, 3);
+        assert!(payload.truncated);
+        assert_eq!(payload.omitted_ids, vec!["mem-2", "mem-3"]);
+        assert!(payload.estimated_tokens <= hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS);
+
+        // 3. Явный max_tokens = 8 000 вмещает 2 записи и оставляет третью в omitted_ids.
+        let larger_body = serde_json::json!({
+            "workspace": workspace_root,
+            "query": "budget",
+            "scope": "project",
+            "limit": 10,
+            "max_tokens": 8_000
+        });
+        let larger_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/memory/recall")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(larger_body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(larger_resp.status(), StatusCode::OK);
+        let larger: hzr_memory::MemoryRecallResponse = serde_json::from_slice(
+            &to_bytes(larger_resp.into_body(), 1_048_576)
+                .await
+                .expect("body"),
+        )
+        .expect("recall JSON");
+        assert_eq!(larger.count, 2);
+        assert!(larger.truncated);
+        assert_eq!(larger.omitted_ids, vec!["mem-3"]);
+        assert!(larger.estimated_tokens <= 8_000);
+
+        server_task.abort();
     }
 }

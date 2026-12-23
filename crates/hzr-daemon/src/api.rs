@@ -1992,6 +1992,15 @@ pub async fn memory_recall(
         return Err(ApiError::bad_request("memory query must not be empty"));
     }
     validate_limit(request.limit)?;
+    if request.max_tokens == Some(0) {
+        return Err(ApiError::bad_request(
+            "memory recall max_tokens must be greater than 0",
+        ));
+    }
+    let effective_max_tokens = request
+        .max_tokens
+        .unwrap_or(hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS)
+        .min(hzr_protocol::HARD_MAX_MEMORY_RECALL_MAX_TOKENS);
     let project = memory_project(&state, &request.workspace).await?;
     let request_started = Instant::now();
     let trace = state.observability.begin_trace(&project, None);
@@ -2110,8 +2119,7 @@ pub async fn memory_recall(
             return Err(error);
         }
     };
-    let total_matches = records.len();
-    let memories = records.into_iter().take(request.limit).collect::<Vec<_>>();
+    let response = apply_memory_recall_budget(records, request.limit, effective_max_tokens);
     state.observability.record_span(
         &trace,
         TraceSpanInput {
@@ -2136,11 +2144,114 @@ pub async fn memory_recall(
             generation: None,
         },
     );
-    Ok(Json(hzr_memory::MemoryRecallResponse {
+    Ok(Json(response))
+}
+
+/// Оценивает объём служебных метаданных записи памяти в байтах (без текста).
+fn memory_record_metadata_bytes(record: &MemoryRecord) -> usize {
+    const STRUCT_OVERHEAD_BYTES: usize = 96;
+    STRUCT_OVERHEAD_BYTES
+        .saturating_add(record.id.len())
+        .saturating_add(record.topic.len())
+        .saturating_add(record.created_at.len())
+        .saturating_add(record.updated_at.len())
+        .saturating_add(record.last_accessed.len())
+        .saturating_add(record.keywords.iter().map(String::len).sum::<usize>())
+        .saturating_add(record.related_ids.iter().map(String::len).sum::<usize>())
+}
+
+/// Оценивает стоимость записи памяти в токенах (`bytes.div_ceil(4)`).
+fn estimate_memory_record_tokens(record: &MemoryRecord) -> usize {
+    let content_bytes = record
+        .summary
+        .len()
+        .saturating_add(record.raw_excerpt.as_deref().map_or(0, str::len));
+    memory_record_metadata_bytes(record)
+        .saturating_add(content_bytes)
+        .div_ceil(4)
+}
+
+/// Безопасно по границам UTF-8 усекает строку до не более чем `max_bytes` байт.
+fn truncate_utf8_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let suffix = if max_bytes >= 3 { "..." } else { "" };
+    let limit = max_bytes.saturating_sub(suffix.len());
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&text[..end]);
+    out.push_str(suffix);
+    out
+}
+
+/// Применяет жёсткий бюджет токенов к отранжированным записям `memory_recall`.
+fn apply_memory_recall_budget(
+    records: Vec<MemoryRecord>,
+    limit: usize,
+    max_tokens: usize,
+) -> hzr_memory::MemoryRecallResponse {
+    let total_matches = records.len();
+    let mut memories = Vec::new();
+    let mut omitted_ids = Vec::new();
+    let mut truncated = false;
+    let mut budget_exhausted = false;
+    let mut estimated_tokens = 0_usize;
+
+    for mut record in records.into_iter().take(limit) {
+        if budget_exhausted {
+            omitted_ids.push(record.id);
+            continue;
+        }
+        let record_tokens = estimate_memory_record_tokens(&record);
+        if memories.is_empty() {
+            if record_tokens <= max_tokens {
+                estimated_tokens = record_tokens;
+                memories.push(record);
+            } else {
+                // Всегда включаем хотя бы первую запись, безопасно усекая её поля под бюджет.
+                let budget_bytes = max_tokens.saturating_mul(4);
+                let meta_bytes = memory_record_metadata_bytes(&record);
+                let content_budget = budget_bytes.saturating_sub(meta_bytes);
+                let summary_budget = content_budget.min(record.summary.len());
+                record.summary = truncate_utf8_to_bytes(&record.summary, summary_budget);
+                let remaining_bytes = content_budget.saturating_sub(record.summary.len());
+                if let Some(raw) = record.raw_excerpt.take() {
+                    if remaining_bytes > 0 {
+                        record.raw_excerpt = Some(truncate_utf8_to_bytes(&raw, remaining_bytes));
+                    }
+                }
+                truncated = true;
+                budget_exhausted = true;
+                estimated_tokens = estimate_memory_record_tokens(&record).min(max_tokens);
+                memories.push(record);
+            }
+            continue;
+        }
+        if estimated_tokens.saturating_add(record_tokens) <= max_tokens {
+            estimated_tokens = estimated_tokens.saturating_add(record_tokens);
+            memories.push(record);
+        } else {
+            truncated = true;
+            budget_exhausted = true;
+            omitted_ids.push(record.id);
+        }
+    }
+
+    hzr_memory::MemoryRecallResponse {
         count: memories.len(),
         total_matches,
         memories,
-    }))
+        truncated,
+        omitted_ids,
+        estimated_tokens,
+    }
 }
 
 pub async fn memory_store(
@@ -6197,5 +6308,71 @@ exit 64
             validate_managed_fork_tool(&["read".into(), "escape/secret".into()], &workspace)
                 .is_err()
         );
+    }
+
+    fn fixture_memory_record(
+        id: &str,
+        summary: String,
+        raw_excerpt: Option<String>,
+    ) -> MemoryRecord {
+        MemoryRecord {
+            score: Some(0.95),
+            id: id.to_owned(),
+            created_at: "2026-12-23T00:00:00Z".into(),
+            updated_at: "2026-12-23T00:00:00Z".into(),
+            last_accessed: "2026-12-23T00:00:00Z".into(),
+            access_count: 1,
+            weight: 1.0,
+            topic: "architecture".into(),
+            summary,
+            raw_excerpt,
+            keywords: vec!["hzr".into(), "memory".into()],
+            importance: Importance::High,
+            source: hzr_memory::MemorySource::Manual,
+            related_ids: Vec::new(),
+            scope: hzr_memory::MemoryScope::Project,
+        }
+    }
+
+    #[test]
+    fn memory_recall_budget_caps_huge_memories_and_tracks_omitted_ids() {
+        // Три записи по ~15 КБ каждая (~3 750 токенов) — по умолчанию (4 000 токенов) влезает только первая.
+        let records = vec![
+            fixture_memory_record("mem-1", "a".repeat(15_000), None),
+            fixture_memory_record("mem-2", "b".repeat(15_000), None),
+            fixture_memory_record("mem-3", "c".repeat(15_000), None),
+        ];
+        let response = super::apply_memory_recall_budget(
+            records,
+            10,
+            hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS,
+        );
+        assert_eq!(response.count, 1);
+        assert_eq!(response.total_matches, 3);
+        assert!(response.truncated);
+        assert_eq!(response.omitted_ids, vec!["mem-2", "mem-3"]);
+        assert!(response.estimated_tokens <= hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS);
+        assert_eq!(response.memories[0].id, "mem-1");
+    }
+
+    #[test]
+    fn memory_recall_budget_safely_truncates_oversized_first_utf8_record() {
+        // Первая запись > 20 КБ кириллицы (2 байта на символ) — обязана усечься без нарушения UTF-8.
+        let huge_cyrillic = "Ж".repeat(12_000);
+        let records = vec![
+            fixture_memory_record("mem-huge", huge_cyrillic, Some("raw".repeat(4_000))),
+            fixture_memory_record("mem-next", "short".into(), None),
+        ];
+        let response = super::apply_memory_recall_budget(
+            records,
+            5,
+            hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS,
+        );
+        assert_eq!(response.count, 1);
+        assert!(response.truncated);
+        assert_eq!(response.omitted_ids, vec!["mem-next"]);
+        assert!(response.estimated_tokens <= hzr_protocol::DEFAULT_MEMORY_RECALL_MAX_TOKENS);
+        assert!(response.memories[0].summary.ends_with("..."));
+        assert!(response.memories[0].raw_excerpt.is_none());
     }
 }
