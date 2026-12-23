@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
 use serde::Serialize;
 
-use crate::adoption::{atomic_write, sha256};
+use crate::adoption::{atomic_write_with_mode, sha256};
 
 /// Binaries that must be reachable by name. `rtk` is deliberately absent: the
 /// compatibility alias is a bundle artifact, and creating it here would reintroduce
@@ -101,15 +101,9 @@ pub fn install(
             }
             std::fs::create_dir_all(prefix)
                 .with_context(|| format!("failed to create {}", prefix.display()))?;
-            atomic_write(&target, &bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                // atomic_write lands 0600; an executable on PATH needs the exec bit.
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
-                    .with_context(|| format!("failed to mark {} executable", target.display()))?;
-            }
+            // Выставляем 0755 до `sync_all()` и `persist()`, чтобы на PATH не было окна без права запуска.
+            atomic_write_with_mode(&target, &bytes, Some(0o755))
+                .with_context(|| format!("failed to atomically install {}", target.display()))?;
         }
 
         binaries.push(BinaryPlacement {

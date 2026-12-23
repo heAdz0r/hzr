@@ -201,3 +201,102 @@ esac
         .expect("server task")
         .expect("server shutdown");
 }
+
+#[tokio::test]
+async fn post_tool_output_expands_to_test_runners_git_diff_and_search_with_recovery() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let workspace = fixture.path().join("workspace");
+    let home = fixture.path().join("home");
+    for path in [&workspace, &home] {
+        fs::create_dir(path).expect("directory");
+    }
+    let workspace = fs::canonicalize(workspace).expect("workspace");
+    let mut config = Config {
+        data_dir: fixture.path().join("data"),
+        ..Config::default()
+    };
+    config.engines.auto_start_icm = false;
+    config.engines.auto_index = false;
+    config.activation.mode = ActivationMode::All;
+    let config_path = fixture.path().join("config.toml");
+    config.write(&config_path).expect("config");
+
+    let bun_raw = format!(
+        "bun test v1.2.0\n{}\nwarn: keep me verbatim\n 180 pass\n 0 fail\nRan 180 tests across 3 files.\n",
+        (0..180)
+            .map(|n| format!("(pass) suite > case_{n} [0.10ms]"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let diff_raw = (0..30)
+        .map(|i| {
+            format!(
+                "diff --git a/src/mod_{i}.rs b/src/mod_{i}.rs\n--- a/src/mod_{i}.rs\n+++ b/src/mod_{i}.rs\n@@ -1,2 +1,10 @@\n{}\n",
+                (0..10)
+                    .map(|l| format!("+pub fn f_{i}_{l}() -> usize {{ {l} }}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    let rg_raw = (0..300)
+        .map(|i| format!("src/file_{}.rs:{i}:pub fn needle_{i}() {{}}", i % 8))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    for (command, raw, slug, expected_snippet) in [
+        ("bun test", bun_raw, "bun-test", "warn: keep me verbatim"),
+        (
+            "git diff main..HEAD",
+            diff_raw,
+            "git-diff",
+            "30 files, +300 / -0 lines",
+        ),
+        (
+            "rg -n \"needle\" src/",
+            rg_raw,
+            "search",
+            "300 matching lines across 8 files",
+        ),
+    ] {
+        let input = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "cwd": workspace,
+            "session_id": "post-expanded",
+            "tool_input": {"command": command},
+            "tool_response": {
+                "stdout": raw,
+                "stderr": "",
+                "interrupted": false,
+                "isImage": false,
+                "exit_code": 0
+            }
+        });
+        let output = observer(&config_path, &workspace, &home, &input).await;
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let replacement: Value = serde_json::from_slice(&output.stdout).expect("replacement JSON");
+        let shown = replacement["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+            .as_str()
+            .expect("replaced stdout");
+        assert!(
+            shown.contains(&format!("[HZR post-tool {slug} v1")),
+            "{command}: {shown}"
+        );
+        assert!(shown.contains(expected_snippet), "{command}: {shown}");
+
+        let recovery_file = config.data_dir.join("hook-output").join(format!(
+            "{slug}-v1-{}.txt",
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        ));
+        assert_eq!(
+            fs::read_to_string(&recovery_file).expect("recovery file"),
+            raw
+        );
+    }
+}

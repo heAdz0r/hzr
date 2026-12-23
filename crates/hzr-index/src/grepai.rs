@@ -365,6 +365,13 @@ fn enable_repository_graph_in_config(path: &Path) -> Result<()> {
 
 /// Replace the managed grepai config atomically (temp file + rename, mode 0600).
 fn write_managed_config(path: &Path, updated: &str) -> Result<()> {
+    // Запрещаем перезапись, если целевой файл подменён симлинком или каталогом.
+    if fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+        return Err(IndexError::InvalidInput {
+            field: "grepai config",
+            reason: format!("{} is not a regular file", path.display()),
+        });
+    }
     let sequence = CONFIG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_extension(format!("yaml.hzr-{}-{sequence}.tmp", std::process::id()));
     let write_result = (|| -> Result<()> {
@@ -391,7 +398,11 @@ fn write_managed_config(path: &Path, updated: &str) -> Result<()> {
             operation: "replace grepai config",
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+        }
+        Ok(())
     })();
     if write_result.is_err() {
         let _ = fs::remove_file(&temporary);

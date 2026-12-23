@@ -1268,3 +1268,73 @@ esac
     fs::set_permissions(&path, permissions).expect("fake grepai must be executable");
     path
 }
+
+#[tokio::test]
+async fn coordinator_skips_auto_index_for_linked_agent_worktrees() {
+    let container = tempfile::tempdir().expect("temporary container");
+    let main_repo = container.path().join("main");
+    fs::create_dir(&main_repo).expect("main repo dir");
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&main_repo)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    let config_email = Command::new("git")
+        .args(["config", "user.email", "hzr@example.com"])
+        .current_dir(&main_repo)
+        .status()
+        .expect("git config email");
+    assert!(config_email.success());
+    let config_name = Command::new("git")
+        .args(["config", "user.name", "HZR"])
+        .current_dir(&main_repo)
+        .status()
+        .expect("git config name");
+    assert!(config_name.success());
+    write_source(&main_repo, "pub fn main_code() {}\n");
+    let add = Command::new("git")
+        .args(["add", "."])
+        .current_dir(&main_repo)
+        .status()
+        .expect("git add");
+    assert!(add.success());
+    let commit = Command::new("git")
+        .args(["commit", "--quiet", "-m", "initial"])
+        .current_dir(&main_repo)
+        .status()
+        .expect("git commit");
+    assert!(commit.success());
+
+    let agent_worktree = main_repo.join(".claude/worktrees/agent-42");
+    fs::create_dir_all(agent_worktree.parent().expect("parent")).expect("worktrees parent");
+    let wt = Command::new("git")
+        .args(["worktree", "add", "--quiet", "--detach"])
+        .arg(&agent_worktree)
+        .current_dir(&main_repo)
+        .status()
+        .expect("git worktree add");
+    assert!(wt.success());
+
+    let data = tempfile::tempdir().expect("managed data root");
+    let binaries = tempfile::tempdir().expect("fake binary root");
+    let grepai = fake_grepai(binaries.path(), "1.2.0");
+    let coordinator = IndexCoordinator::new(
+        data.path().to_path_buf(),
+        PathBuf::from("git"),
+        grepai,
+        deadlines(),
+        true,
+    );
+
+    let result = coordinator.prepare(&agent_worktree).await;
+    assert!(
+        matches!(result, Err(IndexError::NotInitialized { .. })),
+        "linked agent worktree must not auto-build a duplicate index: {result:?}"
+    );
+    assert!(
+        !agent_worktree.join(".grepai").exists(),
+        "no managed symlink or index should be created for linked agent worktree"
+    );
+    coordinator.shutdown().await.expect("coordinator shutdown");
+}

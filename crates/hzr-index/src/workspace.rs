@@ -326,7 +326,8 @@ impl Workspace {
                     Err(error) => Err(error),
                 }
             }
-            IndexPlacement::ManagedSymlink { .. } | IndexPlacement::LegacyProject { .. } => Ok(()),
+            IndexPlacement::ManagedSymlink { target, .. } => create_directory(&target),
+            IndexPlacement::LegacyProject { .. } => Ok(()),
             unsupported => require_supported_placement(unsupported),
         }
     }
@@ -524,6 +525,93 @@ fn create_directory_symlink(target: &Path, link: &Path) -> Result<()> {
         operation: "create managed grepai symlink",
         path: link.to_path_buf(),
         source,
+    })
+}
+
+/// Проверяет, находится ли путь во временном системном каталоге или эфемерном scratch-пространстве Claude.
+/// Такие директории никогда не должны авторегистрироваться в реестре воркспейсов.
+#[must_use]
+pub fn is_ephemeral_temp_path(path: &Path) -> bool {
+    if is_ephemeral_temp_path_lexical(path) {
+        return true;
+    }
+    // Проверяем также канонизированный путь, чтобы отловить симлинки вроде `/tmp` -> `/private/tmp`.
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if is_ephemeral_temp_path_lexical(&canonical) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Проверяет, относится ли путь к связанному эфемерному worktree агента (например, `/.claude/worktrees/...`).
+/// Такие worktree не должны автоматически создавать дубликаты индексов grepai.
+#[must_use]
+pub fn is_linked_agent_worktree(path: &Path) -> bool {
+    if has_consecutive_components(path, &[".claude", "worktrees"]) {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if has_consecutive_components(&canonical, &[".claude", "worktrees"]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Проверяет, является ли путь эфемерным воркспейсом (временным каталогом, scratch-пространством
+/// Claude или связанным эфемерным worktree агента).
+#[must_use]
+pub fn is_ephemeral_workspace_path(path: &Path) -> bool {
+    is_ephemeral_temp_path(path) || is_linked_agent_worktree(path)
+}
+
+fn is_ephemeral_temp_path_lexical(path: &Path) -> bool {
+    // Системные временные корни macOS и Unix.
+    const SYSTEM_TEMP_ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ];
+    if SYSTEM_TEMP_ROOTS
+        .iter()
+        .any(|root| path.starts_with(Path::new(root)))
+    {
+        return true;
+    }
+    // Проверяем также `std::env::temp_dir()`, если он не вырожден в корень ФС.
+    let env_temp = std::env::temp_dir();
+    if env_temp.parent().is_some() {
+        if path.starts_with(&env_temp) {
+            return true;
+        }
+        if let Ok(canonical_temp) = fs::canonicalize(&env_temp) {
+            if canonical_temp.parent().is_some() && path.starts_with(&canonical_temp) {
+                return true;
+            }
+        }
+    }
+    // Эфемерные scratch-воркспейсы Claude Desktop/Code.
+    has_consecutive_components(path, &["Claude", "scratch-workspaces"])
+}
+
+fn has_consecutive_components(path: &Path, sequence: &[&str]) -> bool {
+    if sequence.is_empty() {
+        return false;
+    }
+    let normals: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    normals.windows(sequence.len()).any(|window| {
+        window
+            .iter()
+            .zip(sequence.iter())
+            .all(|(actual, expected)| *actual == std::ffi::OsStr::new(expected))
     })
 }
 
@@ -827,8 +915,12 @@ fn hash_parts(parts: &[&[u8]]) -> String {
 
 #[cfg(test)]
 mod root_tests {
-    use super::find_non_git_root;
+    use super::{
+        find_non_git_root, is_ephemeral_temp_path, is_ephemeral_workspace_path,
+        is_linked_agent_worktree,
+    };
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn home_index_does_not_capture_a_non_git_project() {
@@ -862,5 +954,72 @@ mod root_tests {
         fs::create_dir_all(&project).expect("project");
         fs::write(temporary.path().join(".grepai/config.yaml"), "version: 1").expect("config");
         assert_eq!(find_non_git_root(&project, Some(&home)), project);
+    }
+
+    #[test]
+    fn ephemeral_path_classification_distinguishes_temp_scratch_and_agent_worktrees() {
+        for temp_path in [
+            "/tmp",
+            "/tmp/build-123",
+            "/private/tmp/scratch",
+            "/var/folders/ab/cd/T/.tmpVWx7IL/perm",
+            "/private/var/folders/ab/cd/T/foo",
+            "/Users/andrew/Library/Application Support/Claude/scratch-workspaces/abc/scratch-2026-12-08",
+        ] {
+            let path = Path::new(temp_path);
+            assert!(is_ephemeral_temp_path(path), "expected temp: {temp_path}");
+            assert!(
+                is_ephemeral_workspace_path(path),
+                "expected ephemeral workspace: {temp_path}"
+            );
+            assert!(
+                !is_linked_agent_worktree(path),
+                "unexpected agent worktree: {temp_path}"
+            );
+        }
+
+        let env_temp_child = std::env::temp_dir().join("hzr-ephemeral-probe");
+        assert!(is_ephemeral_temp_path(&env_temp_child));
+        assert!(is_ephemeral_workspace_path(&env_temp_child));
+
+        for worktree_path in [
+            "/Users/andrew/Programming/compass/.claude/worktrees/agent-1",
+            "/Users/andrew/Programming/compass/.claude/worktrees/agent-1/src",
+        ] {
+            let path = Path::new(worktree_path);
+            assert!(
+                !is_ephemeral_temp_path(path),
+                "worktree is not system temp: {worktree_path}"
+            );
+            assert!(
+                is_linked_agent_worktree(path),
+                "expected agent worktree: {worktree_path}"
+            );
+            assert!(
+                is_ephemeral_workspace_path(path),
+                "expected ephemeral workspace: {worktree_path}"
+            );
+        }
+
+        for normal_path in [
+            "/Users/andrew/Programming/hzr",
+            "/Users/andrew/tmp-notes/project",
+            "/Users/andrew/.claude/projects",
+            "/Users/andrew/Claude/notes",
+        ] {
+            let path = Path::new(normal_path);
+            assert!(
+                !is_ephemeral_temp_path(path),
+                "unexpected temp: {normal_path}"
+            );
+            assert!(
+                !is_linked_agent_worktree(path),
+                "unexpected worktree: {normal_path}"
+            );
+            assert!(
+                !is_ephemeral_workspace_path(path),
+                "unexpected ephemeral: {normal_path}"
+            );
+        }
     }
 }

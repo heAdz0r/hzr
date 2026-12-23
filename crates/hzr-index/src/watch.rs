@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::process::{Child, Command};
@@ -13,6 +14,8 @@ use crate::owner::IndexOwner;
 use crate::process;
 use crate::workspace::Workspace;
 
+static WATCH_RUNTIME_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) async fn start(
     binary: &Path,
     workspace: &Workspace,
@@ -22,6 +25,9 @@ pub(crate) async fn start(
     let owner = IndexOwner::acquire(workspace)?;
     // 0.11.4: existing indexes pick up the managed ignore list before the watcher reads it.
     crate::grepai::ensure_managed_ignores_in_config(&workspace.index.config)?;
+    // Так как мы держим эксклюзивную блокировку владельца, любые старые каталоги в `hzr-runtime`
+    // являются осиротевшими после аварийного завершения предыдущих watcher-процессов.
+    prune_orphaned_runtime_dirs(&workspace.index.directory.join("hzr-runtime"));
     let runtime_dir = watch_runtime_dir(workspace);
     std::fs::create_dir_all(&runtime_dir).map_err(|source| IndexError::Io {
         operation: "create grepai watch runtime",
@@ -29,12 +35,24 @@ pub(crate) async fn start(
         source,
     })?;
     let log_path = runtime_dir.join("grepai-watch.log");
-    let stdout = open_log(&log_path)?;
-    let stderr = stdout.try_clone().map_err(|source| IndexError::Io {
-        operation: "clone grepai watch log handle",
-        path: log_path.clone(),
-        source,
-    })?;
+    let stdout = match open_log(&log_path) {
+        Ok(file) => file,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(error);
+        }
+    };
+    let stderr = match stdout.try_clone() {
+        Ok(file) => file,
+        Err(source) => {
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(IndexError::Io {
+                operation: "clone grepai watch log handle",
+                path: log_path,
+                source,
+            });
+        }
+    };
     let mut command = Command::new(binary);
     command
         .args(["watch", "--no-ui", "--log-dir"])
@@ -49,18 +67,30 @@ pub(crate) async fn start(
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .kill_on_drop(true);
-    let mut child = command
-        .spawn()
-        .map_err(|source| IndexError::CommandUnavailable {
-            operation: "start grepai watch",
-            program: binary.to_path_buf(),
-            source,
-        })?;
-    let pid = child.id().ok_or_else(|| IndexError::InvalidEngineOutput {
-        engine: "grepai",
-        operation: "start watch",
-        detail: "spawned watcher has no process id".into(),
-    })?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(IndexError::CommandUnavailable {
+                operation: "start grepai watch",
+                program: binary.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let pid = match child.id() {
+        Some(pid) => pid,
+        None => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = std::fs::remove_dir_all(&runtime_dir);
+            return Err(IndexError::InvalidEngineOutput {
+                engine: "grepai",
+                operation: "start watch",
+                detail: "spawned watcher has no process id".into(),
+            });
+        }
+    };
     if let Err(error) = wait_until_started(
         &mut child,
         pid,
@@ -198,7 +228,23 @@ impl Drop for WatchHandle {
     fn drop(&mut self) {
         if !self.stopped {
             let _ = self.child.start_kill();
+            // Пытаемся сразу собрать уже завершившийся процесс без блокировки.
+            let _ = self.child.try_wait();
             let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
+    }
+}
+
+fn prune_orphaned_runtime_dirs(runtime_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -232,8 +278,9 @@ fn watch_runtime_dir(workspace: &Workspace) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let sequence = WATCH_RUNTIME_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     workspace.index.directory.join("hzr-runtime").join(format!(
-        "{}-{}-{nanos}",
+        "{}-{}-{nanos}-{sequence}",
         &workspace.identity.worktree_id[..12],
         std::process::id()
     ))

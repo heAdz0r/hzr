@@ -33,13 +33,14 @@ use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
 use crate::adoption::NativeToolMode;
-use crate::client::DaemonClient;
+use crate::client::{ClientError, DaemonClient};
 
 #[cfg(test)]
 #[path = "../../../fork-core/rtk/tests/fixtures/anti_evasion_fixture.rs"]
 mod anti_evasion_fixture;
 
 const HOOK_TIMEOUT: Duration = Duration::from_secs(2);
+const REWRITE_RETRY_BACKOFF: Duration = Duration::from_millis(80);
 const MAX_HOOK_INPUT_BYTES: u64 = 2 * 1024 * 1024;
 const SESSION_CORRECTION_NUDGE: u64 = 3;
 const SESSION_BYPASS_COUNT_BUDGET: u64 = 40;
@@ -168,12 +169,10 @@ fn native_observation_request(
         return Ok(None);
     }
     let response = input.get("tool_response");
-    let response_bytes = response
-        .map(serde_json::to_vec)
-        .transpose()
-        .context("failed to size native tool response")?
-        .map_or(0, |bytes| bytes.len());
-    let estimated = u64::try_from(response_bytes / 4).unwrap_or(u64::MAX);
+    let estimated = match response {
+        Some(value) => estimate_native_response_tokens(tool, value)?,
+        None => 0,
+    };
     let cwd = input.get("cwd").and_then(Value::as_str).unwrap_or_default();
     let session_id = input.get("session_id").and_then(Value::as_str);
     let agent = agent_attribution(input);
@@ -232,6 +231,136 @@ fn native_observation_request(
             evasion: Some(evasion),
         }),
     }))
+}
+
+/// Оценивает число токенов фактического доставленного содержимого ответа нативного инструмента,
+/// исключая служебные раздутые поля JSON (`originalFile`, `structuredPatch`) и ограничивая оценку
+/// потолком видимого вывода хоста (`host_output_ceiling_tokens`).
+fn estimate_native_response_tokens(tool: &str, response: &Value) -> Result<u64> {
+    let payload_bytes = extract_native_payload_bytes(tool, response)?;
+    let mut estimated = u64::try_from(payload_bytes / 4).unwrap_or(u64::MAX);
+    if let Some(ceiling) = hzr_core::host_output_ceiling_tokens() {
+        estimated = estimated.min(ceiling);
+    }
+    Ok(estimated)
+}
+
+fn extract_native_payload_bytes(tool: &str, response: &Value) -> Result<usize> {
+    if let Some(text) = response.as_str() {
+        return Ok(text.len());
+    }
+    match tool {
+        "Read" => {
+            if let Some(text) = response
+                .pointer("/file/content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("content").and_then(Value::as_str))
+                .or_else(|| response.get("stdout").and_then(Value::as_str))
+            {
+                return Ok(text.len());
+            }
+        }
+        "Edit" => {
+            let old = response
+                .get("oldString")
+                .or_else(|| response.get("old_string"))
+                .and_then(Value::as_str);
+            let new = response
+                .get("newString")
+                .or_else(|| response.get("new_string"))
+                .and_then(Value::as_str);
+            if old.is_some() || new.is_some() {
+                return Ok(old
+                    .map_or(0, str::len)
+                    .saturating_add(new.map_or(0, str::len)));
+            }
+            if let Some(text) = response
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("stdout").and_then(Value::as_str))
+            {
+                return Ok(text.len());
+            }
+            if let Some(bytes) = stripped_edit_write_json_bytes(response)? {
+                return Ok(bytes);
+            }
+        }
+        "Write" => {
+            if let Some(text) = response
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("stdout").and_then(Value::as_str))
+            {
+                return Ok(text.len());
+            }
+            if let Some(bytes) = stripped_edit_write_json_bytes(response)? {
+                return Ok(bytes);
+            }
+        }
+        "Grep" => {
+            if let Some(text) = response
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("stdout").and_then(Value::as_str))
+            {
+                return Ok(text.len());
+            }
+            if let Some(bytes) = list_filenames_bytes(response) {
+                return Ok(bytes);
+            }
+        }
+        "Glob" => {
+            if let Some(bytes) = list_filenames_bytes(response) {
+                return Ok(bytes);
+            }
+            if let Some(text) = response
+                .get("content")
+                .and_then(Value::as_str)
+                .or_else(|| response.get("stdout").and_then(Value::as_str))
+            {
+                return Ok(text.len());
+            }
+        }
+        _ => {}
+    }
+    Ok(serde_json::to_vec(response)
+        .context("failed to size native tool response")?
+        .len())
+}
+
+fn stripped_edit_write_json_bytes(response: &Value) -> Result<Option<usize>> {
+    let Some(object) = response.as_object() else {
+        return Ok(None);
+    };
+    let filtered: serde_json::Map<String, Value> = object
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "originalFile" | "original_file" | "structuredPatch" | "structured_patch"
+            )
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Ok(Some(
+        serde_json::to_vec(&filtered)
+            .context("failed to size filtered native tool response")?
+            .len(),
+    ))
+}
+
+fn list_filenames_bytes(response: &Value) -> Option<usize> {
+    let entries = response
+        .get("filenames")
+        .or_else(|| response.get("files"))
+        .and_then(Value::as_array)?;
+    let mut total = 0usize;
+    for entry in entries {
+        if let Some(path) = entry.as_str() {
+            total = total.saturating_add(path.len()).saturating_add(1);
+        }
+    }
+    Some(total)
 }
 
 fn read_input() -> Result<Value> {
@@ -293,14 +422,7 @@ async fn rewrite(config: &Config, input: &Value) -> Result<()> {
         // information rather than producing an Ask this hook would immediately override.
         host_execution_grant: host_grant_from_input(input),
     };
-    let managed = if let Ok(client) = DaemonClient::from_config(config) {
-        timeout(HOOK_TIMEOUT, client.exec_rewrite(&request))
-            .await
-            .ok()
-            .and_then(Result::ok)
-    } else {
-        None
-    };
+    let managed = request_daemon_rewrite(config, &request).await;
     let daemon_recorded_policy = managed.is_some();
     // 0.9.4: the host-rule verdict for the operator's command rides along with the decision.
     // 0.9.10: `accounting_correlation_id` is the registration this rewrite opened; if the final
@@ -382,6 +504,60 @@ async fn rewrite(config: &Config, input: &Value) -> Result<()> {
         accounting_notice.as_deref(),
         host_rule_allows,
     ) // 0.9.4
+}
+
+/// Запрашивает переписывание команды у демона с одним коротким ограниченным повтором
+/// (80 мс) при кратковременном сбое соединения или ротации токена во время перезапуска `hzrd`.
+async fn request_daemon_rewrite(
+    config: &Config,
+    request: &ExecApiRequest,
+) -> Option<RtkRewriteOutcome> {
+    let started = Instant::now();
+    match try_daemon_rewrite_once(config, request, HOOK_TIMEOUT).await {
+        Ok(outcome) => return Some(outcome),
+        Err(error) if is_transient_daemon_rewrite_error(&error) => {}
+        Err(_) => return None,
+    }
+    let elapsed = started.elapsed();
+    let remaining = HOOK_TIMEOUT.checked_sub(elapsed.saturating_add(REWRITE_RETRY_BACKOFF))?;
+    if remaining.is_zero() {
+        return None;
+    }
+    tokio::time::sleep(REWRITE_RETRY_BACKOFF).await;
+    try_daemon_rewrite_once(config, request, remaining)
+        .await
+        .ok()
+}
+
+async fn try_daemon_rewrite_once(
+    config: &Config,
+    request: &ExecApiRequest,
+    budget: Duration,
+) -> std::result::Result<RtkRewriteOutcome, DaemonRewriteAttemptError> {
+    let client = DaemonClient::from_config(config).map_err(DaemonRewriteAttemptError::Client)?;
+    match timeout(budget, client.exec_rewrite(request)).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(error)) => Err(DaemonRewriteAttemptError::Client(error)),
+        Err(_) => Err(DaemonRewriteAttemptError::Timeout),
+    }
+}
+
+enum DaemonRewriteAttemptError {
+    Client(ClientError),
+    Timeout,
+}
+
+fn is_transient_daemon_rewrite_error(error: &DaemonRewriteAttemptError) -> bool {
+    match error {
+        DaemonRewriteAttemptError::Timeout => false,
+        DaemonRewriteAttemptError::Client(client_error) => match client_error {
+            ClientError::Transport(_) | ClientError::TokenRead { .. } => true,
+            ClientError::Http { status, .. } | ClientError::Api { status, .. } => {
+                matches!(status.as_u16(), 401 | 502 | 503 | 504)
+            }
+            _ => false,
+        },
+    }
 }
 
 /// 0.9.10: a registration this rewrite opened but no longer uses must not linger.
@@ -4666,5 +4842,141 @@ exit 64
 
         assert_eq!(coverage.unreconciled_rewrites, 3);
         assert_eq!(coverage.lifetime_rewrites, 3);
+    }
+
+    #[test]
+    fn native_observation_extracts_payload_excludes_bloat_and_caps_at_host_ceiling() {
+        let ceiling = hzr_core::host_output_ceiling_tokens().expect("default host ceiling");
+
+        // Огромный `native Read` (2 МБ -> 500K сырых токенов) должен ограничиваться потолком хоста.
+        let huge_read = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Read",
+            "cwd": "/work/app",
+            "session_id": "s-native-cap",
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": "/work/app/big.rs",
+                    "content": "a".repeat(2 * 1024 * 1024)
+                }
+            }
+        });
+        let read_req = super::native_observation_request(&huge_read, NativeToolMode::Observe)
+            .expect("read request")
+            .expect("read observation");
+        assert_eq!(read_req.delivered_tokens_estimated, ceiling);
+        assert_eq!(read_req.baseline_tokens_estimated, ceiling);
+
+        // `native Edit` не должен учитывать `originalFile` и `structuredPatch` в доставленных токенах.
+        let edit = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "cwd": "/work/app",
+            "session_id": "s-native-edit",
+            "tool_response": {
+                "filePath": "/work/app/lib.rs",
+                "oldString": "x".repeat(40),
+                "newString": "y".repeat(40),
+                "originalFile": "z".repeat(120 * 1024),
+                "structuredPatch": [{"lines": ["+y", "-x"], "blob": "w".repeat(60 * 1024)}]
+            }
+        });
+        let edit_req = super::native_observation_request(&edit, NativeToolMode::Observe)
+            .expect("edit request")
+            .expect("edit observation");
+        assert_eq!(edit_req.delivered_tokens_estimated, 20);
+
+        // `native Write` измеряет `content`, игнорируя `originalFile` и `structuredPatch`.
+        let write = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "cwd": "/work/app",
+            "session_id": "s-native-write",
+            "tool_response": {
+                "filePath": "/work/app/out.rs",
+                "content": "c".repeat(400),
+                "originalFile": "z".repeat(120 * 1024),
+                "structuredPatch": [{"blob": "w".repeat(60 * 1024)}]
+            }
+        });
+        let write_req = super::native_observation_request(&write, NativeToolMode::Observe)
+            .expect("write request")
+            .expect("write observation");
+        assert_eq!(write_req.delivered_tokens_estimated, 100);
+    }
+
+    #[tokio::test]
+    async fn daemon_rewrite_retries_once_across_transient_restart() {
+        use std::time::Duration;
+
+        use hzr_exec::RtkRewriteOutcome;
+        use hzr_protocol::ExecApiRequest;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let directory = tempdir().expect("temp directory");
+        let runtime = directory.path().join("runtime");
+        std::fs::create_dir_all(&runtime).expect("runtime dir");
+        let token_path = runtime.join("hzrd.token");
+        let token = "t".repeat(64);
+        std::fs::write(&token_path, &token).expect("token");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))
+                .expect("token mode");
+        }
+
+        // Резервируем свободный порт и освобождаем его, чтобы первая попытка получила ECONNREFUSED.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let address = probe.local_addr().expect("port address");
+        drop(probe);
+
+        let server = tokio::spawn(async move {
+            // Имитируем краткий рестарт демона длительностью 35 мс.
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let listener = TcpListener::bind(address).await.expect("rebind test port");
+            let (mut stream, _) = listener.accept().await.expect("accept retry request");
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf).await.expect("read request");
+            let outcome = RtkRewriteOutcome {
+                decision: RewriteDecision::allow_raw("ok after restart"),
+                evasion: None,
+                accounting_correlation_id: None,
+                host_permission: Some(HostPermissionVerdict::Default),
+            };
+            let body = serde_json::to_vec(&outcome).expect("serialize outcome");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("write headers");
+            stream.write_all(&body).await.expect("write body");
+        });
+
+        let mut cfg = config(directory.path());
+        cfg.daemon.bind = address;
+        let request = ExecApiRequest {
+            channel: None,
+            cwd: directory.path().to_string_lossy().into_owned(),
+            command: "git status".into(),
+            fidelity_requested: false,
+            fidelity_reason: None,
+            timeout_ms: Some(1000),
+            caller_path: None,
+            agent: Some("claude-code".into()),
+            session_id: Some("retry-test".into()),
+            host_execution_grant: None,
+        };
+
+        let outcome = super::request_daemon_rewrite(&cfg, &request)
+            .await
+            .expect("single bounded retry must recover from 35ms daemon restart");
+        assert!(matches!(outcome.decision, RewriteDecision::AllowRaw { .. }));
+        server.await.expect("server completed");
     }
 }

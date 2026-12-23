@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IndexError, Result};
-use crate::workspace::{IndexPlacementPolicy, Workspace};
+use crate::workspace::{IndexPlacementPolicy, Workspace, is_ephemeral_temp_path};
 
 pub const WORKSPACE_REGISTRATION_SCHEMA_VERSION: u16 = 1;
 const REGISTRATION_FILE: &str = "workspace.json";
+const REGISTRATION_LOCK_FILE: &str = ".workspace.json.lock";
 const REGISTRATION_SIZE_LIMIT: u64 = 64 * 1024;
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -29,7 +31,7 @@ pub struct WorkspaceRegistration {
     pub last_seen_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceRegistryWarning {
     pub path: PathBuf,
     pub detail: String,
@@ -42,6 +44,15 @@ pub struct WorkspaceRegistrySnapshot {
 }
 
 impl Workspace {
+    /// Автоматическая регистрация воркспейса с исключением эфемерных временных каталогов
+    /// и scratch-пространств Claude. Возвращает `Ok(None)`, если путь не подлежит регистрации.
+    pub fn register_if_eligible(&self) -> Result<Option<WorkspaceRegistration>> {
+        if is_ephemeral_temp_path(&self.identity.root) {
+            return Ok(None);
+        }
+        self.register().map(Some)
+    }
+
     /// Record this workspace in the HZR-owned registry used by the local visualizer.
     ///
     /// The record is metadata only: it never owns the index and never changes the
@@ -49,14 +60,30 @@ impl Workspace {
     /// timestamp and advances `last_seen_at_ms` atomically.
     pub fn register(&self) -> Result<WorkspaceRegistration> {
         let path = registration_path(self)?;
+        let parent = path.parent().ok_or_else(|| IndexError::InvalidInput {
+            field: "workspace registration",
+            reason: format!("{} has no parent directory", path.display()),
+        })?;
+        fs::create_dir_all(parent).map_err(|source| IndexError::Io {
+            operation: "create workspace registration directory",
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        // Сериализуем цикл чтение-изменение-запись через файловую блокировку,
+        // чтобы исключить гонку между параллельными вызовами `init` и сохранить
+        // монотонность `registered_at_ms` и `last_seen_at_ms`.
+        let lock = acquire_registration_lock(parent)?;
         let now = now_ms()?;
-        let registered_at_ms = read_registration(&path)
-            .ok()
-            .filter(|existing| {
-                existing.repository_id == self.identity.repository_id
-                    && existing.worktree_id == self.identity.worktree_id
-            })
-            .map_or(now, |existing| existing.registered_at_ms);
+        let existing = read_registration(&path).ok().filter(|record| {
+            record.repository_id == self.identity.repository_id
+                && record.worktree_id == self.identity.worktree_id
+        });
+        let registered_at_ms = existing
+            .as_ref()
+            .map_or(now, |record| record.registered_at_ms);
+        let last_seen_at_ms = existing
+            .as_ref()
+            .map_or(now, |record| now.max(record.last_seen_at_ms));
         let registration = WorkspaceRegistration {
             schema_version: WORKSPACE_REGISTRATION_SCHEMA_VERSION,
             root: self.identity.root.clone(),
@@ -66,13 +93,11 @@ impl Workspace {
             linked_worktree: self.identity.linked_worktree,
             index_directory: self.index.directory.clone(),
             registered_at_ms,
-            last_seen_at_ms: now,
+            last_seen_at_ms,
         };
-        validate_registration(
-            &registration,
-            path.parent().unwrap_or_else(|| Path::new(".")),
-        )?;
+        validate_registration(&registration, parent)?;
         write_registration(&path, &registration)?;
+        let _ = FileExt::unlock(&lock);
         Ok(registration)
     }
 }
@@ -365,6 +390,46 @@ fn now_ms() -> Result<u64> {
     })
 }
 
+fn acquire_registration_lock(parent: &Path) -> Result<File> {
+    let lock_path = parent.join(REGISTRATION_LOCK_FILE);
+    // Отказываем, если путь блокировки подменён симлинком или нестандартным файлом.
+    if fs::symlink_metadata(&lock_path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+        return Err(IndexError::InvalidInput {
+            field: "workspace registration lock",
+            reason: format!("{} is not a regular file", lock_path.display()),
+        });
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(&lock_path).map_err(|source| IndexError::Io {
+        operation: "open workspace registration lock",
+        path: lock_path.clone(),
+        source,
+    })?;
+    let metadata = lock.metadata().map_err(|source| IndexError::Io {
+        operation: "inspect workspace registration lock",
+        path: lock_path.clone(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(IndexError::InvalidInput {
+            field: "workspace registration lock",
+            reason: format!("{} is not a regular file", lock_path.display()),
+        });
+    }
+    lock.lock_exclusive().map_err(|source| IndexError::Io {
+        operation: "lock workspace registration",
+        path: lock_path,
+        source,
+    })?;
+    Ok(lock)
+}
+
 fn sync_directory(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
@@ -450,5 +515,62 @@ mod tests {
             assert!(symlinked.registrations.is_empty());
             assert_eq!(symlinked.warnings.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn register_if_eligible_skips_ephemeral_temp_workspace() {
+        let directory = tempdir().expect("temporary directory");
+        let workspace_root = directory.path().join("ephemeral-workspace");
+        let data_root = directory.path().join("data");
+        fs::create_dir_all(&workspace_root).expect("workspace directory");
+        let workspace = Workspace::discover_managed(
+            &workspace_root,
+            Path::new("missing-git"),
+            &data_root,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("discover workspace");
+
+        let skipped = workspace
+            .register_if_eligible()
+            .expect("ephemeral skip must not error");
+        assert!(skipped.is_none());
+        assert!(registered_workspaces(&data_root).registrations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_registrations_preserve_monotonic_timestamps() {
+        let directory = tempdir().expect("temporary directory");
+        let workspace_root = directory.path().join("workspace");
+        let data_root = directory.path().join("data");
+        fs::create_dir_all(&workspace_root).expect("workspace directory");
+        let workspace = Workspace::discover_managed(
+            &workspace_root,
+            Path::new("missing-git"),
+            &data_root,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("discover workspace");
+
+        let tasks = (0..8)
+            .map(|_| {
+                let workspace = workspace.clone();
+                tokio::task::spawn_blocking(move || workspace.register())
+            })
+            .collect::<Vec<_>>();
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.expect("join task").expect("register succeeds"));
+        }
+        let expected_registered_at = results[0].registered_at_ms;
+        for record in &results {
+            assert_eq!(record.registered_at_ms, expected_registered_at);
+            assert!(record.last_seen_at_ms >= record.registered_at_ms);
+        }
+        let snapshot = registered_workspaces(&data_root);
+        assert!(snapshot.warnings.is_empty());
+        assert_eq!(snapshot.registrations.len(), 1);
     }
 }

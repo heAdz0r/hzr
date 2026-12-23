@@ -865,12 +865,45 @@ pub(crate) fn commit_with_lock(
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_with_mode(path, bytes, None)
+}
+
+/// Атомарная запись файла с проверкой на симлинки, `sync_all()` до `persist()`
+/// и сохранением прав доступа существующего файла на Unix (для новых файлов по умолчанию `0600`).
+pub(crate) fn atomic_write_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    explicit_mode: Option<u32>,
+) -> Result<()> {
     validate_lifecycle_target(path)?;
     let parent = path
         .parent()
         .with_context(|| format!("settings path has no parent: {}", path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     validate_lifecycle_target(path)?;
+
+    #[cfg(unix)]
+    let target_mode = {
+        use std::os::unix::fs::PermissionsExt;
+
+        match explicit_mode {
+            Some(mode) => mode & 0o777,
+            None => match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => {
+                    metadata.permissions().mode() & 0o777
+                }
+                Ok(_) => bail!("lifecycle target is not a regular file: {}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to inspect {}", path.display()));
+                }
+            },
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = explicit_mode;
+
     let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(|| {
         format!(
             "failed to create temporary settings in {}",
@@ -884,9 +917,11 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
         temporary
             .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
+            .set_permissions(fs::Permissions::from_mode(target_mode))?;
     }
     temporary.as_file().sync_all()?;
+    // Повторная проверка перед заменой сокращает окно TOCTOU для симлинков.
+    validate_lifecycle_target(path)?;
     temporary
         .persist(path)
         .map_err(|error| error.error)
@@ -961,8 +996,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        HookInstallPolicy, NativeToolMode, atomic_write, install, resolve_hook_binary, status,
-        uninstall,
+        HookInstallPolicy, NativeToolMode, atomic_write, atomic_write_with_mode, install,
+        resolve_hook_binary, status, uninstall,
     };
 
     /// Stable stand-in for the durable installed binary.
@@ -1175,6 +1210,68 @@ mod tests {
         symlink(&real_parent, &parent_link).expect("parent symlink");
         assert!(atomic_write(&parent_link.join("config.toml"), b"new\n").is_err());
         assert!(!real_parent.join("config.toml").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_mode_and_defaults_new_files_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("temporary directory");
+
+        // Новый файл получает приватные права 0600.
+        let created = directory.path().join("new-settings.json");
+        atomic_write(&created, b"{}\n").expect("create new file");
+        assert_eq!(
+            fs::metadata(&created)
+                .expect("created metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Существующий файл сохраняет исходные права доступа (например, 0644 и 0640).
+        let claude_md = directory.path().join("CLAUDE.md");
+        fs::write(&claude_md, b"# Original\n").expect("write original");
+        fs::set_permissions(&claude_md, fs::Permissions::from_mode(0o644)).expect("set 0644");
+        atomic_write(&claude_md, b"# Updated\n").expect("replace preserving 0644");
+        assert_eq!(fs::read(&claude_md).expect("read updated"), b"# Updated\n");
+        assert_eq!(
+            fs::metadata(&claude_md)
+                .expect("updated metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        let group_file = directory.path().join("AGENTS.md");
+        fs::write(&group_file, b"v1\n").expect("write group file");
+        fs::set_permissions(&group_file, fs::Permissions::from_mode(0o640)).expect("set 0640");
+        atomic_write(&group_file, b"v2\n").expect("replace preserving 0640");
+        assert_eq!(
+            fs::metadata(&group_file)
+                .expect("group metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+
+        // Явный режим (например, 0755 для бинарников) выставляется атомарно при замене.
+        let bin = directory.path().join("hzr");
+        fs::write(&bin, b"old").expect("write old bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).expect("set 0644");
+        atomic_write_with_mode(&bin, b"new", Some(0o755)).expect("atomic executable");
+        assert_eq!(
+            fs::metadata(&bin)
+                .expect("bin metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
     }
 
     #[test]

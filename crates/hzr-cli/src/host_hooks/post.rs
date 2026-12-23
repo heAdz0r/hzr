@@ -1,4 +1,12 @@
-//! Claude built-in output replacement. Native command execution is never repeated.
+//! Замена вывода встроенных инструментов Claude (`PostToolUse`).
+//! Исходная команда никогда не запускается повторно; перед заменой оригинал сохраняется в `hook-output/`.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
 use hzr_core::Config;
 use hzr_protocol::{CommandTermination, ForkRunApiRequest};
 use serde_json::{Value, json};
@@ -7,13 +15,62 @@ use sha2::{Digest, Sha256};
 use super::HookHost;
 use crate::client::DaemonClient;
 
-const MARKER: &str = "[HZR post-tool cargo-test v1";
-const MIN_STDOUT_BYTES: usize = 4096;
-const MAX_STDOUT_BYTES: usize = 128 * 1024;
+const MARKER_PREFIX: &str = "[HZR post-tool ";
+const MIN_TEST_STDOUT_BYTES: usize = 4 * 1024;
+const MIN_DIFF_SEARCH_STDOUT_BYTES: usize = 8 * 1024;
+const MAX_STDOUT_BYTES: usize = 256 * 1024;
+const RECOVERY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_PRUNE_PER_WRITE: usize = 256;
+const MAX_PRESERVED_DIAG_LINES: usize = 40;
+const MAX_DIFF_FILES_SHOWN: usize = 40;
+const MAX_DIFF_PREVIEW_LINES: usize = 30;
+const MAX_SEARCH_FILES_SHOWN: usize = 25;
+const MAX_SEARCH_SAMPLE_LINES: usize = 20;
+const MAX_LINE_PREVIEW_CHARS: usize = 200;
 
-/// A deliberately narrow successful-test grammar. Diagnostics, custom test output,
-/// images, errors, unsupported schemas, and managed commands pass through unchanged.
-fn candidate(host: HookHost, input: &Value) -> Option<&str> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PostToolFamily {
+    CargoTest,
+    BunTest,
+    Vitest,
+    Pytest,
+    GoTest,
+    GitDiff,
+    Search,
+}
+
+impl PostToolFamily {
+    const fn slug(self) -> &'static str {
+        match self {
+            Self::CargoTest => "cargo-test",
+            Self::BunTest => "bun-test",
+            Self::Vitest => "vitest",
+            Self::Pytest => "pytest",
+            Self::GoTest => "go-test",
+            Self::GitDiff => "git-diff",
+            Self::Search => "search",
+        }
+    }
+
+    const fn min_stdout_bytes(self) -> usize {
+        match self {
+            Self::CargoTest | Self::BunTest | Self::Vitest | Self::Pytest | Self::GoTest => {
+                MIN_TEST_STDOUT_BYTES
+            }
+            Self::GitDiff | Self::Search => MIN_DIFF_SEARCH_STDOUT_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Candidate<'a> {
+    family: PostToolFamily,
+    stdout: &'a str,
+}
+
+/// Строгий белый список команд для безопасной замены вывода в `PostToolUse`.
+/// Ошибки, прерывания, изображения, цепочки оболочки и уже обработанные ответы не изменяются.
+fn classify_candidate(host: HookHost, input: &Value) -> Option<Candidate<'_>> {
     if host != HookHost::Claude
         || input["hook_event_name"] != "PostToolUse"
         || input["tool_name"] != "Bash"
@@ -21,17 +78,8 @@ fn candidate(host: HookHost, input: &Value) -> Option<&str> {
         return None;
     }
     let command = input["tool_input"]["command"].as_str()?;
-    let mut words = command.split_whitespace();
-    if words.next() != Some("cargo") || words.next() != Some("test") {
-        return None;
-    }
-    // No guessed shell interpretation or command chains.
-    if command
-        .chars()
-        .any(|c| !c.is_ascii_alphanumeric() && !" \t-_=./:,".contains(c))
-    {
-        return None;
-    }
+    let family = match_command_family(command)?;
+
     let response = input.get("tool_response")?.as_object()?;
     if response.get("interrupted")?.as_bool()? || response.get("isImage")?.as_bool()? {
         return None;
@@ -44,33 +92,280 @@ fn candidate(host: HookHost, input: &Value) -> Option<&str> {
         return None;
     }
     let stdout = response.get("stdout")?.as_str()?;
-    if !(MIN_STDOUT_BYTES..=MAX_STDOUT_BYTES).contains(&stdout.len()) || stdout.contains(MARKER) {
+    if !(family.min_stdout_bytes()..=MAX_STDOUT_BYTES).contains(&stdout.len())
+        || stdout.contains(MARKER_PREFIX)
+    {
         return None;
     }
-    let mut summaries = 0;
-    for line in stdout.lines().map(str::trim) {
-        if line.is_empty() {
+    if family == PostToolFamily::CargoTest && !is_valid_cargo_test_stdout(stdout) {
+        return None;
+    }
+    Some(Candidate { family, stdout })
+}
+
+/// Определяет семейство команды, исключая цепочки оболочки, перенаправления и управляемые команды `hzr`.
+fn match_command_family(command: &str) -> Option<PostToolFamily> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || contains_shell_control_chars(trimmed) {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = *words.first()?;
+    if first == "hzr" || first == "rtk" {
+        return None;
+    }
+    if first == "cargo" && words.get(1) == Some(&"test") {
+        return is_safe_cargo_test_command(trimmed, &words[2..])
+            .then_some(PostToolFamily::CargoTest);
+    }
+    if first == "bun" && words.get(1) == Some(&"test") {
+        return Some(PostToolFamily::BunTest);
+    }
+    if is_vitest_command(&words) {
+        return Some(PostToolFamily::Vitest);
+    }
+    if is_pytest_command(&words) {
+        return Some(PostToolFamily::Pytest);
+    }
+    if first == "go" && words.get(1) == Some(&"test") {
+        return Some(PostToolFamily::GoTest);
+    }
+    if is_git_diff_command(&words) {
+        return Some(PostToolFamily::GitDiff);
+    }
+    if matches!(first, "rg" | "grep") {
+        return Some(PostToolFamily::Search);
+    }
+    None
+}
+
+fn contains_shell_control_chars(command: &str) -> bool {
+    command.chars().any(|ch| {
+        matches!(
+            ch,
+            ';' | '|' | '&' | '>' | '<' | '`' | '$' | '\n' | '\r' | '(' | ')'
+        )
+    })
+}
+
+/// Проверяет, что `cargo test` использует только безопасные флаги и не включает `--nocapture`.
+fn is_safe_cargo_test_command(command: &str, args: &[&str]) -> bool {
+    if command
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && !" \t-_=./:,".contains(c))
+    {
+        return false;
+    }
+    let mut after_double_dash = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index];
+        if arg == "--" {
+            after_double_dash = true;
+            index += 1;
             continue;
         }
-        if line.starts_with("test result: ok.") && line.contains("; 0 failed;") {
-            summaries += 1;
-        } else if line.starts_with("test ")
+        if after_double_dash {
+            // Запрещаем `--nocapture` и `--show-output`, так как они намеренно печатают произвольный stdout.
+            if matches!(arg, "--nocapture" | "--show-output") {
+                return false;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(arg, "--nocapture" | "--show-output") {
+            return false;
+        }
+        if !arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
+        let takes_value = matches!(
+            flag,
+            "-p" | "--package"
+                | "--bin"
+                | "--test"
+                | "--example"
+                | "--features"
+                | "--profile"
+                | "--target"
+                | "--manifest-path"
+                | "--color"
+                | "-j"
+                | "--jobs"
+        );
+        let standalone = matches!(
+            flag,
+            "--workspace"
+                | "--lib"
+                | "--bins"
+                | "--tests"
+                | "--examples"
+                | "--doc"
+                | "--all-targets"
+                | "--all-features"
+                | "--no-default-features"
+                | "--release"
+                | "--offline"
+                | "--frozen"
+                | "--locked"
+                | "-q"
+                | "--quiet"
+                | "--no-fail-fast"
+        );
+        if takes_value {
+            if !arg.contains('=') {
+                if index + 1 >= args.len() {
+                    return false;
+                }
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if standalone {
+            index += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+fn is_vitest_command(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["vitest", ..]
+            | ["npx" | "bunx" | "pnpm" | "yarn", "vitest", ..]
+            | ["pnpm", "exec", "vitest", ..]
+    )
+}
+
+fn is_pytest_command(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["pytest", ..] | ["python" | "python3", "-m", "pytest", ..] | ["uv", "run", "pytest", ..]
+    )
+}
+
+fn is_git_diff_command(words: &[&str]) -> bool {
+    matches!(words, ["git", "diff", ..] | ["git", "-C", _, "diff", ..])
+}
+
+/// Проверяет структуру вывода `cargo test`: допускаются строки тестов, сборки и диагностики компилятора,
+/// но отклоняются провалы и произвольный пользовательский stdout.
+fn is_valid_cargo_test_stdout(stdout: &str) -> bool {
+    let mut summaries = 0usize;
+    let mut in_diagnostic = false;
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            in_diagnostic = false;
+            continue;
+        }
+        if line.starts_with("test result:") {
+            in_diagnostic = false;
+            if line.starts_with("test result: ok.") && line.contains("; 0 failed;") {
+                summaries += 1;
+                continue;
+            }
+            // Никогда не заменяем вывод при проваленных тестах.
+            return false;
+        }
+        if line.starts_with("test ")
             && (line.ends_with(" ... ok") || line.ends_with(" ... ignored"))
         {
+            in_diagnostic = false;
             continue;
-        } else if let Some(count) = line
+        }
+        if let Some(count) = line
             .strip_prefix("running ")
             .and_then(|s| s.strip_suffix(" tests").or_else(|| s.strip_suffix(" test")))
         {
-            count.parse::<u64>().ok()?;
-        } else {
-            return None;
+            if count.parse::<u64>().is_ok() {
+                in_diagnostic = false;
+                continue;
+            }
         }
+        if is_cargo_progress_line(line) {
+            in_diagnostic = false;
+            continue;
+        }
+        if is_cargo_diagnostic_start(line) {
+            in_diagnostic = true;
+            continue;
+        }
+        if in_diagnostic && is_cargo_diagnostic_continuation(line) {
+            continue;
+        }
+        return false;
     }
-    (summaries > 0).then_some(stdout)
+    summaries > 0
 }
 
-fn replacement(
+fn is_cargo_progress_line(line: &str) -> bool {
+    [
+        "Compiling ",
+        "Checking ",
+        "Finished ",
+        "Running ",
+        "Doc-tests ",
+        "Fresh ",
+        "Updating ",
+        "Blocking ",
+        "Locking ",
+        "Packaging ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+}
+
+fn is_cargo_diagnostic_start(line: &str) -> bool {
+    line.starts_with("warning:")
+        || line.starts_with("warning[")
+        || line.starts_with("error:")
+        || line.starts_with("error[")
+        || line.starts_with("note:")
+        || line.starts_with("help:")
+}
+
+fn is_cargo_diagnostic_continuation(line: &str) -> bool {
+    line.starts_with("-->")
+        || line.starts_with('|')
+        || line.starts_with('=')
+        || line.starts_with("note:")
+        || line.starts_with("help:")
+        || line.starts_with("for further information")
+        || line.split_once('|').is_some_and(|(gutter, _)| {
+            let g = gutter.trim();
+            g.is_empty() || g.chars().all(|ch| ch.is_ascii_digit())
+        })
+}
+
+fn extract_cargo_diagnostics(stdout: &str) -> Vec<&str> {
+    let mut kept = Vec::new();
+    let mut in_diagnostic = false;
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_diagnostic = false;
+            continue;
+        }
+        if is_cargo_diagnostic_start(trimmed) || trimmed.contains("FAILED") {
+            in_diagnostic = true;
+            kept.push(raw_line);
+        } else if in_diagnostic && is_cargo_diagnostic_continuation(trimmed) {
+            kept.push(raw_line);
+        } else {
+            in_diagnostic = false;
+        }
+    }
+    kept
+}
+
+fn build_cargo_replacement(
     input: &Value,
     stdout: &str,
     filtered: &str,
@@ -82,72 +377,471 @@ fn replacement(
         .filter(|line| line.trim_start().starts_with("test result:"))
         .collect::<Vec<_>>()
         .join("\n");
+    let diagnostics: Vec<&str> = extract_cargo_diagnostics(stdout)
+        .into_iter()
+        .filter(|line| !filtered.contains(line.trim()))
+        .collect();
+    let diag_block = if diagnostics.is_empty() {
+        String::new()
+    } else {
+        format!("\nPreserved diagnostics:\n{}\n", diagnostics.join("\n"))
+    };
     let shown = format!(
-        "{MARKER}; transform={digest}; original stdout: {recovery}]\n{filtered}\nOriginal suite summaries:\n{summaries}\n"
+        "{MARKER_PREFIX}cargo-test v1; transform={digest}; original stdout: {recovery}]\n{filtered}\nOriginal suite summaries:\n{summaries}\n{diag_block}"
     );
+    wrap_replacement(input, shown)
+}
+
+fn wrap_replacement(input: &Value, shown: String) -> Option<Value> {
     let mut response = input["tool_response"].clone();
     response["stdout"] = json!(shown);
     let output =
         json!({"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":response}});
-    // Include the replacement envelope and recovery instructions in the break-even check.
+    // Учитываем накладные расходы конверта и команды восстановления в проверке окупаемости.
     let original_bytes = serde_json::to_vec(&input["tool_response"]).ok()?.len();
     let replacement_bytes = serde_json::to_vec(&output).ok()?.len();
     (replacement_bytes.saturating_add(256) < original_bytes).then_some(output)
 }
 
-/// All failures preserve the successful host result. A returned value is a replacement
-/// proposal, not host-delivery acknowledgement and never a provider-savings receipt.
-pub async fn replace_tool_output(config: &Config, input: &Value, host: HookHost) -> Option<Value> {
-    let stdout = candidate(host, input)?;
-    let cwd = input["cwd"].as_str()?;
-    let client = DaemonClient::from_config(config).ok()?;
-    let result = client
-        .fork_run(&ForkRunApiRequest {
-            cwd: cwd.to_owned(),
-            args: vec!["pipe".into(), "--filter".into(), "cargo-test".into()],
-            stdin: Some(stdout.to_owned()),
-            timeout_ms: Some(1000),
-            agent: Some("claude-post-tool".into()),
-            session_id: input["session_id"].as_str().map(str::to_owned),
-            managed_write: None,
-        })
-        .await
-        .ok()?;
-    if result.termination != CommandTermination::Exited
-        || result.exit_code != Some(0)
-        || result.stdout_truncated
-        || result.stderr_truncated
-        || !result.stderr.is_empty()
-        || result.stdout.trim().is_empty()
-    {
+/// Локальное детерминированное сжатие для расширенных семейств (`bun test`, `vitest`, `pytest`,
+/// `go test`, `git diff`, `rg`/`grep`) с сохранением всех предупреждений, пропусков и итогов.
+fn summarize_local(family: PostToolFamily, stdout: &str) -> Option<String> {
+    match family {
+        PostToolFamily::CargoTest => None,
+        PostToolFamily::BunTest => summarize_bun_test(stdout),
+        PostToolFamily::Vitest => summarize_vitest(stdout),
+        PostToolFamily::Pytest => summarize_pytest(stdout),
+        PostToolFamily::GoTest => summarize_go_test(stdout),
+        PostToolFamily::GitDiff => summarize_git_diff(stdout),
+        PostToolFamily::Search => summarize_search_output(stdout),
+    }
+}
+
+fn summarize_bun_test(stdout: &str) -> Option<String> {
+    let mut passed_lines = 0usize;
+    let mut summaries = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_bun_pass_line(trimmed) {
+            passed_lines += 1;
+            continue;
+        }
+        if is_bun_summary_line(trimmed) {
+            summaries.push(trimmed);
+            continue;
+        }
+        if is_notable_diagnostic(trimmed) {
+            diagnostics.push(raw_line);
+        }
+    }
+    if passed_lines == 0 && summaries.is_empty() {
         return None;
     }
-    let digest = hex::encode(Sha256::digest(stdout.as_bytes()));
+    Some(format_test_summary(
+        "bun test",
+        passed_lines,
+        &summaries,
+        &diagnostics,
+    ))
+}
+
+fn is_bun_pass_line(line: &str) -> bool {
+    line.starts_with("(pass)")
+        || line.starts_with("✓ ")
+        || line.starts_with("✔ ")
+        || line.starts_with("PASS ")
+}
+
+fn is_bun_summary_line(line: &str) -> bool {
+    line.contains(" pass")
+        || line.contains(" fail")
+        || line.contains(" skip")
+        || line.contains(" todo")
+        || line.starts_with("Ran ")
+        || line.contains("expect() calls")
+}
+
+fn summarize_vitest(stdout: &str) -> Option<String> {
+    let mut passed_lines = 0usize;
+    let mut summaries = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("✓ ")
+            || trimmed.starts_with("✔ ")
+            || trimmed.starts_with("PASS ")
+            || trimmed.starts_with("· ")
+        {
+            passed_lines += 1;
+            continue;
+        }
+        if trimmed.starts_with("Test Files")
+            || trimmed.starts_with("Tests")
+            || trimmed.starts_with("Start at")
+            || trimmed.starts_with("Duration")
+            || trimmed.starts_with("Snapshots")
+        {
+            summaries.push(trimmed);
+            continue;
+        }
+        if is_notable_diagnostic(trimmed) {
+            diagnostics.push(raw_line);
+        }
+    }
+    if passed_lines == 0 && summaries.is_empty() {
+        return None;
+    }
+    Some(format_test_summary(
+        "vitest",
+        passed_lines,
+        &summaries,
+        &diagnostics,
+    ))
+}
+
+fn summarize_pytest(stdout: &str) -> Option<String> {
+    let mut passed_lines = 0usize;
+    let mut summaries = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut in_warnings_section = false;
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("===") && trimmed.ends_with("===") {
+            in_warnings_section = trimmed.to_ascii_lowercase().contains("warning");
+            summaries.push(trimmed);
+            continue;
+        }
+        if in_warnings_section {
+            diagnostics.push(raw_line);
+            continue;
+        }
+        if trimmed.contains(" PASSED") || trimmed.ends_with("PASSED") {
+            passed_lines += 1;
+            continue;
+        }
+        if trimmed.starts_with("collected ") || trimmed.starts_with("platform ") {
+            summaries.push(trimmed);
+            continue;
+        }
+        if is_notable_diagnostic(trimmed)
+            || trimmed.contains(" SKIPPED")
+            || trimmed.contains(" XFAIL")
+            || trimmed.contains(" XPASS")
+        {
+            diagnostics.push(raw_line);
+        }
+    }
+    if passed_lines == 0 && summaries.is_empty() {
+        return None;
+    }
+    Some(format_test_summary(
+        "pytest",
+        passed_lines,
+        &summaries,
+        &diagnostics,
+    ))
+}
+
+fn summarize_go_test(stdout: &str) -> Option<String> {
+    let mut passed_lines = 0usize;
+    let mut summaries = Vec::new();
+    let mut diagnostics = Vec::new();
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("--- PASS:") {
+            passed_lines += 1;
+            continue;
+        }
+        if trimmed.starts_with("=== RUN")
+            || trimmed.starts_with("=== PAUSE")
+            || trimmed.starts_with("=== CONT")
+        {
+            continue;
+        }
+        if trimmed.starts_with("ok\t")
+            || trimmed.starts_with("ok  ")
+            || trimmed.starts_with("?\t")
+            || trimmed == "PASS"
+        {
+            summaries.push(trimmed);
+            continue;
+        }
+        if trimmed.starts_with("--- SKIP:")
+            || trimmed.starts_with("--- FAIL:")
+            || trimmed.starts_with("FAIL")
+            || is_notable_diagnostic(trimmed)
+        {
+            diagnostics.push(raw_line);
+        }
+    }
+    if passed_lines == 0 && summaries.is_empty() {
+        return None;
+    }
+    Some(format_test_summary(
+        "go test",
+        passed_lines,
+        &summaries,
+        &diagnostics,
+    ))
+}
+
+fn is_notable_diagnostic(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("warning")
+        || lower.contains("warn:")
+        || lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("skip")
+        || lower.contains("todo")
+        || lower.contains("panic")
+        || lower.contains("data race")
+        || lower.contains("deprecated")
+}
+
+fn format_test_summary(
+    label: &str,
+    passed_lines: usize,
+    summaries: &[&str],
+    diagnostics: &[&str],
+) -> String {
+    let mut out = format!("{label}: {passed_lines} passing test lines compacted\n");
+    if !summaries.is_empty() {
+        out.push_str("Suite summaries:\n");
+        for line in summaries {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !diagnostics.is_empty() {
+        out.push_str("Preserved warnings/skips/diagnostics:\n");
+        for line in diagnostics.iter().take(MAX_PRESERVED_DIAG_LINES) {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if diagnostics.len() > MAX_PRESERVED_DIAG_LINES {
+            let omitted = diagnostics.len() - MAX_PRESERVED_DIAG_LINES;
+            out.push_str(&format!(
+                "... +{omitted} more diagnostic lines in original stdout\n"
+            ));
+        }
+    }
+    out
+}
+
+fn summarize_git_diff(stdout: &str) -> Option<String> {
+    let mut files: Vec<(String, usize, usize)> = Vec::new();
+    let mut total_added = 0usize;
+    let mut total_deleted = 0usize;
+    let mut total_lines = 0usize;
+    let mut preview = Vec::new();
+
+    for line in stdout.lines() {
+        total_lines += 1;
+        if preview.len() < MAX_DIFF_PREVIEW_LINES {
+            preview.push(truncate_chars(line, MAX_LINE_PREVIEW_CHARS));
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest
+                .split_whitespace()
+                .nth(1)
+                .map(|p| p.strip_prefix("b/").unwrap_or(p))
+                .unwrap_or(rest)
+                .to_owned();
+            files.push((path, 0, 0));
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            total_added += 1;
+            if let Some(current) = files.last_mut() {
+                current.1 += 1;
+            }
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            total_deleted += 1;
+            if let Some(current) = files.last_mut() {
+                current.2 += 1;
+            }
+        }
+    }
+
+    if total_lines == 0 {
+        return None;
+    }
+
+    let mut out = format!(
+        "git diff summary: {} files, +{} / -{} lines ({} total diff lines, {} bytes)\n",
+        files.len(),
+        total_added,
+        total_deleted,
+        total_lines,
+        stdout.len()
+    );
+    if !files.is_empty() {
+        out.push_str("Changed files:\n");
+        for (path, added, deleted) in files.iter().take(MAX_DIFF_FILES_SHOWN) {
+            out.push_str(&format!("  {path} (+{added}/-{deleted})\n"));
+        }
+        if files.len() > MAX_DIFF_FILES_SHOWN {
+            let omitted = files.len() - MAX_DIFF_FILES_SHOWN;
+            out.push_str(&format!("  ... +{omitted} more files\n"));
+        }
+    }
+    out.push_str("Preview (first lines):\n");
+    for line in preview {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn summarize_search_output(stdout: &str) -> Option<String> {
+    let mut total_lines = 0usize;
+    let mut per_file: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut sample = Vec::new();
+
+    for line in stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+        if sample.len() < MAX_SEARCH_SAMPLE_LINES {
+            sample.push(truncate_chars(line, MAX_LINE_PREVIEW_CHARS));
+        }
+        if let Some((file, _)) = line.split_once(':') {
+            if !file.is_empty() && !file.chars().any(char::is_whitespace) {
+                *per_file.entry(file).or_insert(0) += 1;
+            }
+        }
+    }
+
+    if total_lines == 0 {
+        return None;
+    }
+
+    let mut ranked: Vec<(&str, usize)> = per_file.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+
+    let mut out = format!(
+        "search summary: {total_lines} matching lines across {} files ({} bytes)\n",
+        ranked.len(),
+        stdout.len()
+    );
+    if !ranked.is_empty() {
+        out.push_str("Top files:\n");
+        for (file, count) in ranked.iter().take(MAX_SEARCH_FILES_SHOWN) {
+            out.push_str(&format!("  {file}: {count}\n"));
+        }
+        if ranked.len() > MAX_SEARCH_FILES_SHOWN {
+            let omitted = ranked.len() - MAX_SEARCH_FILES_SHOWN;
+            out.push_str(&format!("  ... +{omitted} more files\n"));
+        }
+    }
+    out.push_str("Sample matches:\n");
+    for line in sample {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+/// Все ошибки сохраняют исходный результат хоста. Возвращаемое значение — предложение замены,
+/// а не подтверждение доставки хостом и не квитанция биллинговой экономии.
+pub async fn replace_tool_output(config: &Config, input: &Value, host: HookHost) -> Option<Value> {
+    let candidate = classify_candidate(host, input)?;
+    let digest = hex::encode(Sha256::digest(candidate.stdout.as_bytes()));
     let path = config
         .data_dir
         .join("hook-output")
-        .join(format!("cargo-test-v1-{digest}.txt"));
+        .join(format!("{}-v1-{digest}.txt", candidate.family.slug()));
     let path_text = path.to_str()?;
     let recovery = format!(
         "hzr read '{}' --level none",
         path_text.replace('\'', "'\\''")
     );
-    let output = replacement(input, stdout, &result.stdout, &recovery, &digest)?;
-    // Versioned content-addressed exact recovery is durable before replacing anything.
-    persist_original(&path, stdout.as_bytes(), 128 * 1024 * 1024, 2048).ok()?;
+
+    let output = match candidate.family {
+        PostToolFamily::CargoTest => {
+            let cwd = input["cwd"].as_str()?;
+            let client = DaemonClient::from_config(config).ok()?;
+            let result = client
+                .fork_run(&ForkRunApiRequest {
+                    cwd: cwd.to_owned(),
+                    args: vec!["pipe".into(), "--filter".into(), "cargo-test".into()],
+                    stdin: Some(candidate.stdout.to_owned()),
+                    timeout_ms: Some(1000),
+                    agent: Some("claude-post-tool".into()),
+                    session_id: input["session_id"].as_str().map(str::to_owned),
+                    managed_write: None,
+                })
+                .await
+                .ok()?;
+            if result.termination != CommandTermination::Exited
+                || result.exit_code != Some(0)
+                || result.stdout_truncated
+                || result.stderr_truncated
+                || !result.stderr.is_empty()
+                || result.stdout.trim().is_empty()
+            {
+                return None;
+            }
+            build_cargo_replacement(input, candidate.stdout, &result.stdout, &recovery, &digest)?
+        }
+        family => {
+            let summary = summarize_local(family, candidate.stdout)?;
+            let shown = format!(
+                "{MARKER_PREFIX}{} v1; transform={digest}; original stdout: {recovery}]\n{summary}",
+                family.slug()
+            );
+            wrap_replacement(input, shown)?
+        }
+    };
+
+    // Точный оригинал сохраняется на диск до выдачи замены; устаревшие артефакты (>24ч) подчищаются.
+    persist_original(&path, candidate.stdout.as_bytes(), 128 * 1024 * 1024, 2048).ok()?;
     Some(output)
 }
 
-/// Refuse new replacements at capacity; advertised originals are never evicted.
+/// Сохраняет оригинал под квотой; при записи оппортунистически очищает артефакты старше 24 часов.
 fn persist_original(
-    path: &std::path::Path,
+    path: &Path,
     bytes: &[u8],
     max_bytes: u64,
     max_artifacts: usize,
 ) -> anyhow::Result<()> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Write;
+    persist_original_at(path, bytes, max_bytes, max_artifacts, SystemTime::now())
+}
 
+fn persist_original_at(
+    path: &Path,
+    bytes: &[u8],
+    max_bytes: u64,
+    max_artifacts: usize,
+    now: SystemTime,
+) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("recovery path has no parent"))?;
@@ -180,11 +874,15 @@ fn persist_original(
             Ok(()) => break,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && attempts < 25 => {
                 attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => return Err(error.into()),
         }
     }
+
+    // Ограниченная нефатальная очистка файлов восстановления старше 24 часов под блокировкой квоты.
+    prune_expired_recovery_files(parent, path, now);
+
     // Dropping the descriptor releases the process lock even on early return.
     crate::adoption::validate_lifecycle_target(path)?;
     match fs::symlink_metadata(path) {
@@ -238,9 +936,60 @@ fn persist_original(
     Ok(())
 }
 
+/// Удаляет устаревшие (>24ч) регулярные файлы из `hook-output/` без переходов по симлинкам.
+fn prune_expired_recovery_files(parent: &Path, keep_path: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        if pruned >= MAX_PRUNE_PER_WRITE {
+            break;
+        }
+        if entry.file_name() == ".quota.lock" {
+            continue;
+        }
+        let entry_path = entry.path();
+        if entry_path == keep_path {
+            continue;
+        }
+        let Ok(metadata) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age > RECOVERY_TTL)
+            && fs::remove_file(&entry_path).is_ok()
+        {
+            pruned += 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bash_post_input(command: &str, stdout: String) -> Value {
+        json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "tool_response": {
+                "stdout": stdout,
+                "stderr": "compiler warning: preserve exactly\n",
+                "interrupted": false,
+                "isImage": false,
+                "extra": {"status": "preserved"}
+            }
+        })
+    }
 
     fn input() -> Value {
         let stdout = format!(
@@ -250,17 +999,17 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        json!({"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cargo test --lib"},
-            "tool_response":{"stdout":stdout,"stderr":"compiler warning: preserve exactly\n","interrupted":false,"isImage":false,"extra":{"status":"preserved"}}})
+        bash_post_input("cargo test --lib", stdout)
     }
 
     #[test]
     fn replacement_preserves_shape_status_stderr_and_suite_totals() {
         let input = input();
-        let raw = candidate(HookHost::Claude, &input).expect("supported fixture");
-        let output = replacement(
+        let candidate = classify_candidate(HookHost::Claude, &input).expect("supported fixture");
+        assert_eq!(candidate.family, PostToolFamily::CargoTest);
+        let output = build_cargo_replacement(
             &input,
-            raw,
+            candidate.stdout,
             "cargo test: 180 passed",
             "hzr read '/private/recovery' --level none",
             "abc",
@@ -279,16 +1028,184 @@ mod tests {
         assert_eq!(output["hookSpecificOutput"]["hookEventName"], "PostToolUse");
         let mut replay = input.clone();
         replay["tool_response"] = response.clone();
-        assert!(candidate(HookHost::Claude, &replay).is_none());
+        assert!(classify_candidate(HookHost::Claude, &replay).is_none());
+    }
+
+    #[test]
+    fn cargo_test_accepts_safe_flags_preserves_warnings_and_rejects_nocapture() {
+        let stdout = format!(
+            "Compiling hzr-cli v0.13.0\nwarning: unused variable: `x`\n --> src/lib.rs:12:9\n  |\n12 |     let x = 1;\n  |         ^ help: if this is intentional\nrunning 180 tests\n{}\ntest result: ok. 180 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n",
+            (0..180)
+                .map(|n| format!("test suite::case_{n} ... ok"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        for cmd in [
+            "cargo test --workspace --all-targets --all-features",
+            "cargo test -p hzr-cli --bin hzr",
+            "cargo test --lib -- filter_name",
+        ] {
+            let payload = bash_post_input(cmd, stdout.clone());
+            let found =
+                classify_candidate(HookHost::Claude, &payload).expect("expected cargo test match");
+            assert_eq!(found.family, PostToolFamily::CargoTest);
+            let output = build_cargo_replacement(
+                &payload,
+                found.stdout,
+                "cargo test: 180 passed",
+                "hzr read '/private/recovery' --level none",
+                "digest",
+            )
+            .expect("replacement breaks even");
+            let shown = output["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+                .as_str()
+                .expect("stdout string");
+            assert!(shown.contains("warning: unused variable: `x`"), "{shown}");
+            assert!(shown.contains("--> src/lib.rs:12:9"), "{shown}");
+        }
+
+        for rejected in [
+            "cargo test -- --nocapture",
+            "cargo test --lib -- --show-output",
+            "cargo test --nocapture",
+        ] {
+            let payload = bash_post_input(rejected, stdout.clone());
+            assert!(
+                classify_candidate(HookHost::Claude, &payload).is_none(),
+                "must reject {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_test_runners_summarize_passing_lines_and_preserve_warnings() {
+        // bun test
+        let bun_stdout = format!(
+            "bun test v1.2.0\n{}\nwarn: experimental flag enabled\n 200 pass\n 0 fail\n 1 skip\nRan 201 tests across 4 files. [120.00ms]\n",
+            (0..200)
+                .map(|n| format!("(pass) suite > case number {n} [0.10ms]"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let bun_in = bash_post_input("bun test src/", bun_stdout);
+        let bun_cand = classify_candidate(HookHost::Claude, &bun_in).expect("bun candidate");
+        assert_eq!(bun_cand.family, PostToolFamily::BunTest);
+        let bun_sum = summarize_local(bun_cand.family, bun_cand.stdout).expect("bun summary");
+        assert!(bun_sum.contains("200 passing test lines compacted"));
+        assert!(bun_sum.contains("warn: experimental flag enabled"));
+        assert!(bun_sum.contains("200 pass"));
+        assert!(wrap_replacement(&bun_in, bun_sum).is_some());
+
+        // vitest
+        let vitest_stdout = format!(
+            "{}\nwarning: deprecated matcher\n Test Files  3 passed (3)\n      Tests  180 passed (180)\n   Duration  1.12s\n",
+            (0..180)
+                .map(|n| format!(" ✓ src/mod_{n}.test.ts (1 test) 2ms"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let vitest_in = bash_post_input("npx vitest run", vitest_stdout);
+        let vitest_cand =
+            classify_candidate(HookHost::Claude, &vitest_in).expect("vitest candidate");
+        assert_eq!(vitest_cand.family, PostToolFamily::Vitest);
+        let vitest_sum =
+            summarize_local(vitest_cand.family, vitest_cand.stdout).expect("vitest summary");
+        assert!(vitest_sum.contains("180 passing test lines compacted"));
+        assert!(vitest_sum.contains("Test Files  3 passed"));
+        assert!(vitest_sum.contains("warning: deprecated matcher"));
+        assert!(wrap_replacement(&vitest_in, vitest_sum).is_some());
+
+        // pytest
+        let pytest_stdout = format!(
+            "collected 180 items\n{}\ntests/test_skip.py::test_opt SKIPPED (linux only)\n=== warnings summary ===\nDeprecationWarning: old api\n=== 180 passed, 1 skipped, 1 warning in 1.23s ===\n",
+            (0..180)
+                .map(|n| format!("tests/test_core.py::test_case_{n} PASSED [ 50%]"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let pytest_in = bash_post_input("python3 -m pytest -v", pytest_stdout);
+        let pytest_cand =
+            classify_candidate(HookHost::Claude, &pytest_in).expect("pytest candidate");
+        assert_eq!(pytest_cand.family, PostToolFamily::Pytest);
+        let pytest_sum =
+            summarize_local(pytest_cand.family, pytest_cand.stdout).expect("pytest summary");
+        assert!(pytest_sum.contains("180 passing test lines compacted"));
+        assert!(pytest_sum.contains("SKIPPED (linux only)"));
+        assert!(pytest_sum.contains("DeprecationWarning: old api"));
+        assert!(pytest_sum.contains("180 passed, 1 skipped"));
+        assert!(wrap_replacement(&pytest_in, pytest_sum).is_some());
+
+        // go test
+        let go_stdout = format!(
+            "{}\n--- SKIP: TestOptional (0.00s)\nPASS\nok  \tgithub.com/hzr/pkg\t0.42s\n",
+            (0..180)
+                .map(|n| format!("=== RUN   TestCase{n}\n--- PASS: TestCase{n} (0.00s)"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let go_in = bash_post_input("go test -v ./...", go_stdout);
+        let go_cand = classify_candidate(HookHost::Claude, &go_in).expect("go test candidate");
+        assert_eq!(go_cand.family, PostToolFamily::GoTest);
+        let go_sum = summarize_local(go_cand.family, go_cand.stdout).expect("go test summary");
+        assert!(go_sum.contains("180 passing test lines compacted"));
+        assert!(go_sum.contains("--- SKIP: TestOptional"));
+        assert!(go_sum.contains("ok  \tgithub.com/hzr/pkg"));
+        assert!(wrap_replacement(&go_in, go_sum).is_some());
+    }
+
+    #[test]
+    fn git_diff_and_search_bound_large_outputs_above_8kb() {
+        let diff_stdout = (0..25)
+            .map(|i| {
+                format!(
+                    "diff --git a/src/file_{i}.rs b/src/file_{i}.rs\n--- a/src/file_{i}.rs\n+++ b/src/file_{i}.rs\n@@ -1,5 +1,10 @@\n{}\n",
+                    (0..10)
+                        .map(|l| format!("+pub fn added_line_{i}_{l}() -> usize {{ {l} }}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(diff_stdout.len() >= MIN_DIFF_SEARCH_STDOUT_BYTES);
+        let diff_in = bash_post_input("git diff main..HEAD", diff_stdout);
+        let diff_cand = classify_candidate(HookHost::Claude, &diff_in).expect("git diff candidate");
+        assert_eq!(diff_cand.family, PostToolFamily::GitDiff);
+        let diff_sum =
+            summarize_local(diff_cand.family, diff_cand.stdout).expect("git diff summary");
+        assert!(diff_sum.contains("25 files, +250 / -0 lines"));
+        assert!(diff_sum.contains("src/file_0.rs (+10/-0)"));
+        assert!(wrap_replacement(&diff_in, diff_sum).is_some());
+
+        let rg_stdout = (0..300)
+            .map(|i| {
+                format!(
+                    "crates/hzr-cli/src/mod_{}.rs:{i}:pub fn matched_symbol_{i}() {{}}",
+                    i % 10
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rg_stdout.len() >= MIN_DIFF_SEARCH_STDOUT_BYTES);
+        let rg_in = bash_post_input("rg -n \"matched_symbol\" crates/", rg_stdout);
+        let rg_cand = classify_candidate(HookHost::Claude, &rg_in).expect("rg candidate");
+        assert_eq!(rg_cand.family, PostToolFamily::Search);
+        let rg_sum = summarize_local(rg_cand.family, rg_cand.stdout).expect("rg summary");
+        assert!(rg_sum.contains("300 matching lines across 10 files"));
+        assert!(rg_sum.contains("crates/hzr-cli/src/mod_0.rs: 30"));
+        assert!(wrap_replacement(&rg_in, rg_sum).is_some());
     }
 
     #[test]
     fn unsupported_or_sensitive_output_is_not_replaced() {
         let original = input();
-        assert!(candidate(HookHost::Codex, &original).is_none());
+        assert!(classify_candidate(HookHost::Codex, &original).is_none());
         for (pointer, value) in [
             ("/tool_input/command", json!("hzr exec run 'cargo test'")),
             ("/tool_input/command", json!("cargo test; cat secret")),
+            ("/tool_input/command", json!("git diff | head -20")),
+            ("/tool_input/command", json!("rg foo src/ && rm -rf /tmp/x")),
             ("/hook_event_name", json!("PostToolUseFailure")),
             ("/tool_name", json!("Read")),
             ("/tool_response/interrupted", json!(true)),
@@ -298,10 +1215,18 @@ mod tests {
                 json!("test result: ok. 1 passed; 0 failed;"),
             ),
             ("/tool_response/stderr", json!({"changed":"shape"})),
+            ("/tool_response/exit_code", json!(1)),
         ] {
             let mut input = original.clone();
-            *input.pointer_mut(pointer).expect("fixture value") = value;
-            assert!(candidate(HookHost::Claude, &input).is_none(), "{pointer}");
+            if pointer == "/tool_response/exit_code" {
+                input["tool_response"]["exit_code"] = value;
+            } else {
+                *input.pointer_mut(pointer).expect("fixture value") = value;
+            }
+            assert!(
+                classify_candidate(HookHost::Claude, &input).is_none(),
+                "{pointer}"
+            );
         }
         let mut custom = original;
         let stdout = custom["tool_response"]["stdout"]
@@ -310,7 +1235,7 @@ mod tests {
             .to_owned();
         custom["tool_response"]["stdout"] =
             json!(format!("{stdout}important custom test output\n"));
-        assert!(candidate(HookHost::Claude, &custom).is_none());
+        assert!(classify_candidate(HookHost::Claude, &custom).is_none());
     }
 
     #[test]
@@ -329,6 +1254,22 @@ mod tests {
         std::fs::write(&first, b"corrupt").expect("corrupt fixture");
         assert!(persist_original(&first, b"original", 128, 4).is_err());
         assert_eq!(std::fs::read(&first).expect("original"), b"corrupt");
+    }
+
+    #[test]
+    fn recovery_prunes_files_older_than_24_hours_before_quota_check() {
+        let directory = tempfile::tempdir().expect("directory");
+        let stale = directory.path().join("hook-output/stale.txt");
+        let fresh = directory.path().join("hook-output/fresh.txt");
+        persist_original(&stale, b"old-data", 16, 1).expect("write stale");
+        assert!(stale.exists());
+
+        // Сдвигаем контрольное время вперёд на 25 часов, чтобы `stale.txt` стал просроченным.
+        let future = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+        persist_original_at(&fresh, b"new-data", 16, 1, future)
+            .expect("pruning expired artifact frees quota for new write");
+        assert!(!stale.exists(), "expired hook-output file must be pruned");
+        assert_eq!(fs::read(&fresh).expect("fresh"), b"new-data");
     }
 
     #[cfg(unix)]
@@ -383,7 +1324,9 @@ mod tests {
     #[test]
     fn envelope_overhead_must_break_even() {
         let input = input();
-        let raw = candidate(HookHost::Claude, &input).expect("fixture value");
-        assert!(replacement(&input, raw, raw, "recovery", "hash").is_none());
+        let cand = classify_candidate(HookHost::Claude, &input).expect("fixture value");
+        assert!(
+            build_cargo_replacement(&input, cand.stdout, cand.stdout, "recovery", "hash").is_none()
+        );
     }
 }

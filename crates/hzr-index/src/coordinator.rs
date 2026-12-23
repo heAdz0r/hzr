@@ -7,6 +7,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio::time::Instant;
 
 use crate::IndexStatus;
+use crate::workspace::is_linked_agent_worktree;
 use crate::{Deadlines, GrepAi, IndexGeneration, InitOptions, Result, WatchHandle, Workspace};
 
 #[derive(Clone, Debug)]
@@ -60,8 +61,14 @@ struct WatcherEntry {
     failed_at: Option<Instant>,
 }
 
+struct CachedWorkspace {
+    workspace: Workspace,
+    last_used: Instant,
+}
+
 const DEFAULT_WATCHER_LIMIT: usize = 8;
 const DEFAULT_WATCHER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_CACHED_WORKSPACES: usize = 128;
 
 #[derive(Clone)]
 pub struct IndexCoordinator {
@@ -75,7 +82,7 @@ pub struct IndexCoordinator {
     watcher_lifecycle: Arc<RwLock<()>>,
     watcher_limit: usize,
     watcher_idle_ttl: Duration,
-    workspaces: Arc<Mutex<HashMap<PathBuf, Workspace>>>,
+    workspaces: Arc<Mutex<HashMap<PathBuf, CachedWorkspace>>>,
 }
 
 impl IndexCoordinator {
@@ -131,15 +138,18 @@ impl IndexCoordinator {
             self.deadlines.version,
         )
         .await?;
-        if let Some(workspace) = self
-            .workspaces
-            .lock()
-            .await
-            .get(&discovered.identity.root)
-            .cloned()
         {
-            workspace.require_managed_index()?;
-            return Ok(workspace);
+            let mut cache = self.workspaces.lock().await;
+            if let Some(entry) = cache.get_mut(&discovered.identity.root) {
+                if entry.workspace.identity.root.exists() {
+                    entry.last_used = Instant::now();
+                    let workspace = entry.workspace.clone();
+                    drop(cache);
+                    workspace.require_managed_index()?;
+                    return Ok(workspace);
+                }
+                cache.remove(&discovered.identity.root);
+            }
         }
         let workspace = Workspace::discover_managed(
             &discovered.identity.root,
@@ -149,11 +159,30 @@ impl IndexCoordinator {
         )
         .await?;
         workspace.require_managed_index()?;
-        self.workspaces
-            .lock()
-            .await
-            .insert(workspace.identity.root.clone(), workspace.clone());
+        let mut cache = self.workspaces.lock().await;
+        // Ограничиваем размер кэша воркспейсов в памяти демона с вытеснением по LRU.
+        if !cache.contains_key(&workspace.identity.root) && cache.len() >= MAX_CACHED_WORKSPACES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(
+            workspace.identity.root.clone(),
+            CachedWorkspace {
+                workspace: workspace.clone(),
+                last_used: Instant::now(),
+            },
+        );
         Ok(workspace)
+    }
+
+    /// Удаляет закэшированный воркспейс из памяти координатора (например, после GC или миграции).
+    pub async fn evict_workspace(&self, root: &Path) {
+        self.workspaces.lock().await.remove(root);
     }
 
     pub async fn workspace_for_builtin_search(&self, start: &Path) -> Result<Workspace> {
@@ -184,7 +213,9 @@ impl IndexCoordinator {
             self.deadlines.clone(),
         )
         .await?;
-        if self.auto_index {
+        // Связанные эфемерные worktree агента (`/.claude/worktrees/...`) не индексируем
+        // автоматически, чтобы не плодить копии `index.gob` / `symbols.gob` по 150–750 МБ.
+        if self.auto_index && !is_linked_agent_worktree(&workspace.identity.root) {
             grepai.initialize(&InitOptions::default()).await?;
             workspace.exclude_managed_entry(); // 0.10.1: daemon-created links stay out of git status
             self.ensure_watcher(&grepai).await?;
@@ -334,15 +365,24 @@ impl IndexCoordinator {
         let _lifecycle = self.watcher_lifecycle.read().await;
         let _budget = self.watcher_budget.lock().await;
         let key = grepai.workspace().identity.worktree_id.clone();
-        {
+        let dead_handle = {
             let mut watchers = self.watchers.lock().await;
             if let Some(entry) = watchers.get_mut(&key) {
                 if entry.handle.is_running()? {
                     entry.last_used = Instant::now();
                     return Ok(());
                 }
-                watchers.remove(&key);
+                watchers
+                    .remove(&key)
+                    .map(|entry| (key.clone(), entry.handle))
+            } else {
+                None
             }
+        };
+        // Корректно завершаем и освобождаем ресурсы упавшего watcher вне мьютекса,
+        // чтобы освободить блокировку владельца и каталог runtime до перезапуска.
+        if let Some(dead) = dead_handle {
+            let _ = shutdown_watchers(vec![dead]).await;
         }
         shutdown_watchers(self.take_evictions(true).await?).await?;
         let handle = grepai.start_watch().await?;
