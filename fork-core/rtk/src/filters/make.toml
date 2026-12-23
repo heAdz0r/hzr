@@ -6,7 +6,7 @@ strip_lines_matching = [
   "^\\s*$",
   "^Nothing to be done",
 ]
-max_lines = 50
+tail_lines = 50
 on_empty = "make: ok"
 
 [[tests.make]]
@@ -39,3 +39,112 @@ make[1]: Entering directory '/home/user'
 make[1]: Leaving directory '/home/user'
 """
 expected = "make: ok"
+
+[[tests.make]]
+name = "keeps trailing compiler errors via tail_lines"
+input = """
+gcc -c f01.c
+gcc -c f02.c
+gcc -c f03.c
+gcc -c f04.c
+gcc -c f05.c
+gcc -c f06.c
+gcc -c f07.c
+gcc -c f08.c
+gcc -c f09.c
+gcc -c f10.c
+gcc -c f11.c
+gcc -c f12.c
+gcc -c f13.c
+gcc -c f14.c
+gcc -c f15.c
+gcc -c f16.c
+gcc -c f17.c
+gcc -c f18.c
+gcc -c f19.c
+gcc -c f20.c
+gcc -c f21.c
+gcc -c f22.c
+gcc -c f23.c
+gcc -c f24.c
+gcc -c f25.c
+gcc -c f26.c
+gcc -c f27.c
+gcc -c f28.c
+gcc -c f29.c
+gcc -c f30.c
+gcc -c f31.c
+gcc -c f32.c
+gcc -c f33.c
+gcc -c f34.c
+gcc -c f35.c
+gcc -c f36.c
+gcc -c f37.c
+gcc -c f38.c
+gcc -c f39.c
+gcc -c f40.c
+gcc -c f41.c
+gcc -c f42.c
+gcc -c f43.c
+gcc -c f44.c
+gcc -c f45.c
+gcc -c f46.c
+gcc -c f47.c
+gcc -c f48.c
+gcc -c f49.c
+gcc -c f50.c
+fatal error: missing.h: No such file or directory
+"""
+expected = """
+... (1 lines omitted)
+gcc -c f02.c
+gcc -c f03.c
+gcc -c f04.c
+gcc -c f05.c
+gcc -c f06.c
+gcc -c f07.c
+gcc -c f08.c
+gcc -c f09.c
+gcc -c f10.c
+gcc -c f11.c
+gcc -c f12.c
+gcc -c f13.c
+gcc -c f14.c
+gcc -c f15.c
+gcc -c f16.c
+gcc -c f17.c
+gcc -c f18.c
+gcc -c f19.c
+gcc -c f20.c
+gcc -c f21.c
+gcc -c f22.c
+gcc -c f23.c
+gcc -c f24.c
+gcc -c f25.c
+gcc -c f26.c
+gcc -c f27.c
+gcc -c f28.c
+gcc -c f29.c
+gcc -c f30.c
+gcc -c f31.c
+gcc -c f32.c
+gcc -c f33.c
+gcc -c f34.c
+gcc -c f35.c
+gcc -c f36.c
+gcc -c f37.c
+gcc -c f38.c
+gcc -c f39.c
+gcc -c f40.c
+gcc -c f41.c
+gcc -c f42.c
+gcc -c f43.c
+gcc -c f44.c
+gcc -c f45.c
+gcc -c f46.c
+gcc -c f47.c
+gcc -c f48.c
+gcc -c f49.c
+gcc -c f50.c
+fatal error: missing.h: No such file or directory
+"""

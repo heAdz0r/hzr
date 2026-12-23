@@ -141,4 +141,55 @@ fn blob_show_windows_only_large_utf8_blobs() {
         assert_eq!(got.stderr, native.stderr, "{args:?}");
         assert_eq!(got.status.code(), native.status.code(), "{args:?}");
     }
+
+    // #4823: поддержка bare blob SHA и синтаксиса `<rev>^{blob}`.
+    let blob_sha = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD:big.txt"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let by_sha = rtk(&dir, &["show", &blob_sha]);
+    assert!(by_sha.status.success());
+    let by_sha_text = String::from_utf8_lossy(&by_sha.stdout);
+    assert!(by_sha_text.starts_with("line 0 of"), "{by_sha_text}");
+    assert!(by_sha_text.contains("lines 1-400 of 3000"), "{by_sha_text}");
+
+    let peel = format!("{blob_sha}^{{blob}}");
+    let by_peel = rtk(&dir, &["show", &peel]);
+    assert!(by_peel.status.success());
+    let by_peel_text = String::from_utf8_lossy(&by_peel.stdout);
+    assert!(by_peel_text.starts_with("line 0 of"), "{by_peel_text}");
+    assert!(by_peel_text.contains("lines 1-400 of 3000"), "{by_peel_text}");
+}
+
+#[test]
+fn plain_git_branch_lists_only_local_branches_without_injecting_all() {
+    let dir = repo(1);
+    // Создаём локальную ветку и фейковую remote-tracking ссылку `refs/remotes/origin/remote-only`.
+    git(dir.path(), &["branch", "feature-local"]);
+    let head_sha = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    git(
+        dir.path(),
+        &["update-ref", "refs/remotes/origin/remote-only", &head_sha],
+    );
+
+    let plain = rtk(&dir, &["branch"]);
+    assert!(plain.status.success());
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(plain_text.contains("main"), "{plain_text}");
+    assert!(plain_text.contains("feature-local"), "{plain_text}");
+    assert!(
+        !plain_text.contains("remote-only"),
+        "plain `git branch` must not inject `-a`: {plain_text}"
+    );
+
+    let all = rtk(&dir, &["branch", "-a"]);
+    assert!(all.status.success());
+    let all_text = String::from_utf8_lossy(&all.stdout);
+    assert!(
+        all_text.contains("remote-only"),
+        "`git branch -a` must include remote branches: {all_text}"
+    );
 }

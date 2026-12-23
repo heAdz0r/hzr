@@ -423,15 +423,60 @@ impl StreamFilter for SearchStreamFilter {
     }
 }
 
+/// Проверяет, отклонил ли BusyBox / BSD `grep` инъецированные флаги (`--null`, `-I`, `--line-buffered`, #5192).
+fn looks_like_rejected_injected_flag(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("unrecognized option")
+        || lower.contains("invalid option")
+        || lower.contains("illegal option")
+        || lower.contains("unknown option")
+        || lower.contains("usage:")
+}
+
 fn show_file(paths: &[String], extra_args: &[String]) -> bool {
+    // Последний из `-h`/`--no-filename` и `-H`/`--with-filename` имеет приоритет.
+    let mut explicit_filename: Option<bool> = None;
+    let mut has_recursive_flag = false;
+    let mut i = 0;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--with-filename" {
+            explicit_filename = Some(true);
+        } else if arg == "--no-filename" {
+            explicit_filename = Some(false);
+        } else if arg == "--recursive"
+            || arg == "--dereference-recursive"
+            || arg == "--directories=recurse"
+        {
+            has_recursive_flag = true;
+        } else if arg == "-d" || arg == "--directories" {
+            // `-d read` / `-d skip` после `-r` не должны сбрасывать `has_recursive_flag`,
+            // так как реальный grep при `-r -d read`/`-r -d skip` сохраняет префикс имени файла.
+            if extra_args.get(i + 1).map(String::as_str) == Some("recurse") {
+                has_recursive_flag = true;
+            }
+            i += 2;
+            continue;
+        } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            for ch in cluster.chars() {
+                match ch {
+                    'H' => explicit_filename = Some(true),
+                    'h' => explicit_filename = Some(false),
+                    'r' | 'R' => has_recursive_flag = true,
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(explicit) = explicit_filename {
+        return explicit;
+    }
+
     paths.len() > 1
         || paths.iter().any(|p| std::path::Path::new(p).is_dir())
-        || has_short_flag(extra_args, 'H')
-        || has_short_flag(extra_args, 'r')
-        || has_short_flag(extra_args, 'R')
-        || extra_args
-            .iter()
-            .any(|f| f == "--with-filename" || f == "--recursive")
+        || has_recursive_flag
 }
 
 fn show_line(extra_args: &[String]) -> bool {
@@ -627,6 +672,16 @@ pub fn run(
 
     let exit_code = result.exit_code;
     let raw_output = result.stdout.clone();
+
+    // BusyBox / BSD grep fallback (#5192): если grep отверг инъецированные флаги (`--null`, `-I`),
+    // перезапускаем исходную команду пользователя без наших флагов.
+    if matches!(engine, Engine::Grep)
+        && exit_code == 2
+        && raw_output.is_empty()
+        && looks_like_rejected_injected_flag(&result.stderr)
+    {
+        return passthrough(&timer, engine, &args, &real_cmd, false);
+    }
 
     // Unparseable shape re-runs verbatim below (with its own stderr), so handle it
     // before surfacing this run's stderr (#2333).
@@ -964,6 +1019,31 @@ mod tests {
             extract_pattern_path(Engine::Grep, &["-rT", "foo", "src"]);
         assert_eq!((patterns, paths), (vec!["foo".to_string()], vec!["src".to_string()]));
         assert_eq!(flags, vec!["-rT"]);
+    }
+
+    #[test]
+    fn test_show_file_preserves_filename_when_d_read_or_skip_follows_r() {
+        let single = vec!["file.txt".to_string()];
+        let args_read = vec!["-r".to_string(), "-d".to_string(), "read".to_string()];
+        let args_skip = vec!["-r".to_string(), "-d".to_string(), "skip".to_string()];
+        assert!(show_file(&single, &args_read));
+        assert!(show_file(&single, &args_skip));
+        // Явный `-h` всё же подавляет имя файла.
+        let args_no_file = vec!["-r".to_string(), "-h".to_string()];
+        assert!(!show_file(&single, &args_no_file));
+    }
+
+    #[test]
+    fn test_looks_like_rejected_injected_flag() {
+        assert!(looks_like_rejected_injected_flag(
+            "grep: unrecognized option: null\nBusyBox v1.36.1\nUsage: grep ..."
+        ));
+        assert!(looks_like_rejected_injected_flag(
+            "grep: illegal option -- -\nusage: grep ..."
+        ));
+        assert!(!looks_like_rejected_injected_flag(
+            "grep: missing.txt: No such file or directory"
+        ));
     }
 
     // 0.10.0: heading shape keeps every path, number and byte of content

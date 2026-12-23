@@ -791,7 +791,8 @@ impl PinnedRtkAdapter {
 
         let raw = render_command(command);
         let mut rewrite = Command::new(&self.config.binary);
-        rewrite.arg("rewrite-plan").arg(&raw);
+        // Разделитель `--` защищает команды, начинающиеся с `-` / `--help`, от разбора флагов clap (#5127).
+        rewrite.arg("rewrite-plan").arg("--").arg(&raw);
         if byte_fidelity {
             rewrite.env(BYTE_FIDELITY_ENV, "1");
         } else {
@@ -1603,5 +1604,76 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_plan_passes_double_dash_before_leading_hyphen_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("rtk");
+        let log = dir.path().join("argv.log");
+        let runtime = super::ForkRuntimePaths::from_data_root(dir.path());
+        let expected = super::expected_engine_identity().expect("embedded engine identity");
+        let contract_json = serde_json::to_string(&expected).expect("serialize contract");
+
+        // Фейковый бинарник `rtk` проверяет наличие `--` перед аргументом команды (#5127).
+        let script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               --version) echo 'rtk {PINNED_RTK_VERSION}' ;;\n\
+               contract) printf '%s\\n' '{}' ;;\n\
+               rewrite) echo 'rtk rewrite: Raw command to rewrite' ;;\n\
+               proxy) echo 'rtk proxy: without filtering' ;;\n\
+               rewrite-plan)\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$2\" != \"--\" ]; then\n\
+                   echo 'missing -- separator' >&2\n\
+                   exit 2\n\
+                 fi\n\
+                 printf '%s\\n' '{{\"decision\":\"proxy\"}}'\n\
+                 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            contract_json.replace('\'', "'\\''"),
+            log.display(),
+        );
+        std::fs::write(&bin, script).expect("write fake rtk");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake rtk");
+
+        let adapter = PinnedRtkAdapter::detect(RtkAdapterConfig {
+            binary: bin,
+            runtime_paths: Some(runtime),
+            ..RtkAdapterConfig::default()
+        })
+        .await;
+        assert!(
+            matches!(
+                adapter.capabilities().rewrite,
+                super::RtkRewriteInterface::ForkCli
+            ),
+            "unexpected capabilities: {:?}",
+            adapter.capabilities()
+        );
+
+        for raw in ["--help", "-v", "-c"] {
+            let cmd = CanonicalCommand::shell(raw);
+            let outcome = adapter.decide_with_plan_in(&cmd, None).await;
+            assert!(
+                matches!(
+                    outcome.decision,
+                    crate::RewriteDecision::AllowRewrite { .. }
+                ),
+                "expected proxy decision for {raw}, got: {:?}",
+                outcome.decision
+            );
+        }
+
+        let recorded = std::fs::read_to_string(&log).expect("read recorded argv");
+        assert!(recorded.contains("rewrite-plan -- --help"), "{recorded}");
+        assert!(recorded.contains("rewrite-plan -- -v"), "{recorded}");
+        assert!(recorded.contains("rewrite-plan -- -c"), "{recorded}");
     }
 }

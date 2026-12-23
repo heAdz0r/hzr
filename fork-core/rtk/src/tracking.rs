@@ -1789,12 +1789,16 @@ impl TimedExecution {
         attribution: Option<OperationAttribution>,
     ) -> AccountingWriteStatus {
         let attribution = receipt_attribution(attribution);
-        let route =
-            if attribution.evasion.is_some() || measurement == AccountingMeasurement::Unmeasured {
-                AccountingRoute::Bypassed
-            } else {
-                AccountingRoute::Optimized
-            };
+        // Только реальные bypass-классы (hatch / capability gap / privileged prefix) и unmeasured
+        // переводят чек в `Bypassed`. Успешно переписанные и отфильтрованные команды (например E5)
+        // сохраняют `Optimized` и фактическое сжатие.
+        let route = if evasion_forces_bypass(attribution.evasion.as_ref())
+            || measurement == AccountingMeasurement::Unmeasured
+        {
+            AccountingRoute::Bypassed
+        } else {
+            AccountingRoute::Optimized
+        };
         // 0.10.0: both sides are what the host could show the model. Claude Code cuts Bash
         // output at BASH_MAX_OUTPUT_LENGTH (30 000 chars by default), so crediting a 625 KB
         // diff as ~156k saved tokens claimed savings the session could never have spent.
@@ -1847,6 +1851,18 @@ impl TimedExecution {
             },
         )
     }
+}
+
+/// Возвращает `true` только для классов уклонения, означающих реальный отказ от фильтрации.
+fn evasion_forces_bypass(evasion: Option<&EvasionAttribution>) -> bool {
+    evasion.is_some_and(|ev| {
+        matches!(
+            ev.class,
+            hzr_engine_contract::EvasionClass::E7FidelityHatch
+                | hzr_engine_contract::EvasionClass::E10CapabilityGap
+                | hzr_engine_contract::EvasionClass::E11PrivilegedPrefix
+        )
+    })
 }
 
 fn receipt_mode() -> bool {
@@ -2371,5 +2387,49 @@ mod tests {
             glob_val,
             format!("/home/user/my_project{}*", std::path::MAIN_SEPARATOR)
         );
+    }
+
+    #[test]
+    fn receipt_route_preserves_savings_for_filtered_evasion_classes() {
+        let make_evasion = |class: hzr_engine_contract::EvasionClass| EvasionAttribution {
+            class,
+            wrapper_depth: 0,
+            interpreter: None,
+            path_form: hzr_engine_contract::EvasionPathForm::Bare,
+            stage_count: 2,
+            hatch_marker: matches!(class, hzr_engine_contract::EvasionClass::E7FidelityHatch),
+            avoidable: false,
+            tier: hzr_engine_contract::EnforcementTier::T0TransparentRewrite,
+            fidelity_reason: None,
+            fidelity_validation: hzr_engine_contract::FidelityValidation::NotRequested,
+        };
+
+        // Фильтруемые классы (E1/E2/E4/E5 и др.) не должны принудительно обнулять экономию.
+        for filtered_class in [
+            hzr_engine_contract::EvasionClass::E1QuotedCoveredCommand,
+            hzr_engine_contract::EvasionClass::E2ShellWrapper,
+            hzr_engine_contract::EvasionClass::E4ExecutablePath,
+            hzr_engine_contract::EvasionClass::E5PipelineOrRedirect,
+        ] {
+            let ev = make_evasion(filtered_class);
+            assert!(
+                !evasion_forces_bypass(Some(&ev)),
+                "filtered class {filtered_class:?} must not force Bypassed"
+            );
+        }
+
+        // Реальные bypass-классы обязаны форсировать Bypassed.
+        for bypass_class in [
+            hzr_engine_contract::EvasionClass::E7FidelityHatch,
+            hzr_engine_contract::EvasionClass::E10CapabilityGap,
+            hzr_engine_contract::EvasionClass::E11PrivilegedPrefix,
+        ] {
+            let ev = make_evasion(bypass_class);
+            assert!(
+                evasion_forces_bypass(Some(&ev)),
+                "bypass class {bypass_class:?} must force Bypassed"
+            );
+        }
+        assert!(!evasion_forces_bypass(None));
     }
 }

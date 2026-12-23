@@ -65,11 +65,12 @@ lazy_static! {
         .map(|r| Regex::new(r.pattern).expect("invalid regex"))
         .collect();
     static ref ENV_PREFIX: Regex = {
+        // Фикс #3262: неэкранированная часть не может матчить кавычки, исключая backtracking внутрь значений в кавычках.
         let double_quoted = r#""(?:[^"\\]|\\.)*""#;
-        let single_quoted = r#"'(?:[^'\\]|\\.)*'"#;
-        let unquoted = r#"[^\s]*"#;
-        let env_value = format!("(?:{}|{}|{})", double_quoted, single_quoted, unquoted);
-        let env_assign = format!(r#"[A-Z_][A-Z0-9_]*={}"#, env_value);
+        let single_quoted = r#"'[^']*'"#;
+        let unquoted = r#"(?:\\.|[^\s'"\\;&|<>()])"#;
+        let env_value = format!("(?:{}|{}|{})*", double_quoted, single_quoted, unquoted);
+        let env_assign = format!(r#"[A-Za-z_][A-Za-z0-9_]*={}"#, env_value);
         Regex::new(&format!(
             r#"^(?:sudo\s+|(?:(?:/usr)?/bin/)?env\s+|{}\s+)+"#,
             env_assign
@@ -591,8 +592,14 @@ pub fn canonical_attribution(
     command: &str,
     outcome: &RewriteOutcome,
 ) -> Option<EvasionAttribution> {
-    let wrapper_depth = wrapper_depth(command, 0);
-    let tokens = tokenize(command);
+    // Разворачиваем безопасные shell-префиксы (`export K=V &&`, `cd <dir> &&`, `umask N &&`),
+    // чтобы штатные цепочки не помечались ложным E5PipelineOrRedirect.
+    let effective_command = match split_safe_shell_prefix(command) {
+        Some((_, rest)) if matches!(outcome, RewriteOutcome::Rewritten(_)) => rest,
+        _ => command,
+    };
+    let wrapper_depth = wrapper_depth(effective_command, 0);
+    let tokens = tokenize(effective_command);
     let stage_count = tokens
         .iter()
         .filter(|token| {
@@ -602,20 +609,22 @@ pub fn canonical_attribution(
         .count()
         .saturating_add(1)
         .min(u16::MAX as usize) as u16;
-    let hatch = fidelity_signal(command);
-    let interpreter = interpreter_signal(command);
-    let path_form = path_form(command);
+    let hatch = fidelity_signal(effective_command);
+    let interpreter = interpreter_signal(effective_command);
+    let path_form = path_form(effective_command);
     let pipeline = tokens.iter().any(|token| {
         matches!(
             token.kind,
             TokenKind::Operator | TokenKind::Pipe(_) | TokenKind::Redirect
         )
     });
-    let quoted = command.contains(['\'', '"']);
-    let nested_dump = aggregate_dump(command);
-    let diagnostic = ledger_sqlite_query(command);
+    // E1 срабатывает только если заквотирован сам токен команды (`'git' status`, `"rg" pat`, `g'i't status`),
+    // а не обычные аргументы в кавычках (`rg -n "foo bar"`, `sed -n '1,120p'`, `git log --grep="fix"`).
+    let quoted_command = has_quoted_covered_command(effective_command);
+    let nested_dump = aggregate_dump(effective_command);
+    let diagnostic = ledger_sqlite_query(effective_command);
 
-    let class = if privilege_prefix(command).is_some() {
+    let class = if privilege_prefix(effective_command).is_some() {
         EvasionClass::E11PrivilegedPrefix
     } else if hatch.requested {
         EvasionClass::E7FidelityHatch
@@ -623,7 +632,7 @@ pub fn canonical_attribution(
         EvasionClass::E9DiagnosticBypass
     } else if nested_dump {
         EvasionClass::E6NestedUnboundedReader
-    } else if interpreter.is_some() && interpreter_reads_or_launches_children(command) {
+    } else if interpreter.is_some() && interpreter_reads_or_launches_children(effective_command) {
         EvasionClass::E3InterpreterRead
     } else if wrapper_depth > 0 {
         EvasionClass::E2ShellWrapper
@@ -634,7 +643,7 @@ pub fn canonical_attribution(
         EvasionPathForm::AbsoluteSystem | EvasionPathForm::ResolvedAlias
     ) {
         EvasionClass::E4ExecutablePath
-    } else if quoted && matches!(outcome, RewriteOutcome::Rewritten(_)) {
+    } else if quoted_command {
         EvasionClass::E1QuotedCoveredCommand
     } else if matches!(
         outcome,
@@ -919,6 +928,137 @@ fn rewrite_command_impl(
     rewrite_single(trimmed, &compiled, &normalized_prefixes)
 }
 
+/// Проверяет, содержит ли команда заквотированный токен покрываемой команды
+/// (например `'git' status`, `"rg" pattern`, `g'i't status`), не реагируя на
+/// обычные аргументы в кавычках (`rg -n "foo bar"`, `sed -n '1,120p' file.rs`).
+fn has_quoted_covered_command(command: &str) -> bool {
+    for segment in split_on_operators(command, false) {
+        let trimmed = segment.trim();
+        let (_, rest) = strip_disabled_prefix(trimmed);
+        let spans = shell_word_spans(rest);
+        let Some(first_span) = spans.first() else {
+            continue;
+        };
+        let raw_word = &rest[first_span.clone()];
+        if !raw_word.contains(['\'', '"']) {
+            continue;
+        }
+        // Снимаем кавычки с токена команды и проверяем, является ли он покрываемой командой.
+        let unquoted_program = shell_split(raw_word)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if unquoted_program.is_empty() {
+            continue;
+        }
+        let tail = &rest[first_span.end..];
+        let unquoted_cmd = format!("{unquoted_program}{tail}");
+        if has_existing_route(&unquoted_cmd)
+            || unquoted_cmd.starts_with("head ")
+            || unquoted_cmd.starts_with("tail ")
+            || unquoted_cmd.starts_with("sed -n ")
+            || unquoted_cmd.starts_with("nl -ba ")
+            || matches!(unquoted_program.as_str(), "cat" | "grep" | "rg" | "git")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Проверяет, является ли сегмент безопасным shell-префиксом (`export K=V`, `cd <dir>`, `umask N`),
+/// не меняющим семантику фильтрации следующей команды и не содержащим редиректов/подстановок.
+fn is_safe_shell_prefix_segment(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() || crate::discover::lexer::contains_unattestable_construct(trimmed) {
+        return false;
+    }
+    let tokens = tokenize(trimmed);
+    if tokens.iter().any(|token| {
+        matches!(
+            token.kind,
+            TokenKind::Operator | TokenKind::Pipe(_) | TokenKind::Redirect
+        )
+    }) {
+        return false;
+    }
+    let words = shell_split(trimmed);
+    let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+    let Some(&program) = word_refs.first() else {
+        return false;
+    };
+    match program {
+        "export" => {
+            if word_refs.len() < 2 {
+                return false;
+            }
+            word_refs[1..].iter().all(|arg| {
+                // Запрещаем флаги `-f`/`-p` и переопределение PATH (его проверяет отдельный guard).
+                !arg.starts_with('-')
+                    && !arg.starts_with("PATH=")
+                    && *arg != "PATH"
+                    && arg.split_once('=').is_none_or(|(name, _)| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+            })
+        }
+        "cd" => {
+            // Разрешаем `cd`, `cd <dir>`, `cd -L/-P/-- <dir>`; запрещаем `cd -` (печатает путь).
+            match word_refs.as_slice() {
+                ["cd"] => true,
+                ["cd", dir] => *dir != "-",
+                ["cd", flag, dir] => matches!(*flag, "-L" | "-P" | "--") && *dir != "-",
+                _ => false,
+            }
+        }
+        "umask" => {
+            // Только явная установка маски (например `umask 022`), но не вывод текущей маски.
+            matches!(word_refs.as_slice(), ["umask", mode] if !mode.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+/// Отделяет ведущую цепочку безопасных shell-префиксов (`export K=V &&`, `cd <dir> &&`,
+/// `umask N &&`, а также разделители `;`), возвращая `(prefix_with_op, rest)`.
+fn split_safe_shell_prefix(cmd: &str) -> Option<(&str, &str)> {
+    let tokens = tokenize(cmd);
+    let mut seg_start = 0usize;
+    let mut split_at: Option<usize> = None;
+
+    for tok in &tokens {
+        match tok.kind {
+            TokenKind::Operator if matches!(tok.value.as_str(), "&&" | ";") => {
+                let segment = cmd[seg_start..tok.offset].trim();
+                if is_safe_shell_prefix_segment(segment) {
+                    let after_op = tok.offset + tok.value.len();
+                    let next_start = after_op
+                        + cmd[after_op..]
+                            .find(|ch: char| !ch.is_whitespace())
+                            .unwrap_or(0);
+                    split_at = Some(next_start);
+                    seg_start = next_start;
+                } else {
+                    break;
+                }
+            }
+            TokenKind::Operator | TokenKind::Pipe(_) => break,
+            TokenKind::Shellism if tok.value == "&" => break,
+            _ => {}
+        }
+    }
+
+    let boundary = split_at?;
+    let rest = cmd[boundary..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((&cmd[..boundary], rest))
+}
+
 fn rewrite_single(
     trimmed: &str,
     excluded: &[ExcludePattern],
@@ -934,6 +1074,17 @@ fn rewrite_single(
         || trimmed.contains(" & ");
     if !has_compound && (trimmed.starts_with("rtk ") || trimmed == "rtk") {
         return Some(trimmed.to_string());
+    }
+
+    // Прозрачно разворачиваем ведущие безопасные shell-префиксы (`export K=V &&`, `cd <dir> &&`,
+    // `umask N &&`), чтобы вложенные пайплайны и покрытые команды (`cd dir && cat f | head -20`)
+    // также попадали под фильтры.
+    if let Some((prefix, rest)) = split_safe_shell_prefix(trimmed) {
+        if let Some(rewritten_rest) = rewrite_single(rest, excluded, transparent_prefixes) {
+            if rewritten_rest != rest {
+                return Some(format!("{prefix}{rewritten_rest}"));
+            }
+        }
     }
 
     rewrite_bounded_read_pipeline(trimmed)
@@ -2756,10 +2907,9 @@ mod tests {
     #[test]
     fn canonical_plan_attribution_is_closed_and_payload_free() {
         for (command, class) in [
-            (
-                "sed -n '1,3p' README.md",
-                EvasionClass::E1QuotedCoveredCommand,
-            ),
+            ("'git' status", EvasionClass::E1QuotedCoveredCommand),
+            ("\"rg\" pattern src/", EvasionClass::E1QuotedCoveredCommand),
+            ("g'i't status", EvasionClass::E1QuotedCoveredCommand),
             ("sh -c 'cat README.md'", EvasionClass::E2ShellWrapper),
             (
                 "python3 -c 'print(open(\"README.md\").read())'",
@@ -2801,6 +2951,28 @@ mod tests {
             assert!(!serialized.contains("SELECT"));
         }
 
+        // Обычные аргументы в кавычках и безопасные shell-префиксы НЕ являются уклонением E1/E5.
+        for normal in [
+            "cat README.md",
+            "sed -n '1,120p' README.md",
+            r#"rg -n "foo bar" src/"#,
+            r#"git log --grep="fix""#,
+            "export RUST_LOG=debug && cargo test",
+            "cd crates && git status",
+            "umask 022 && cargo test",
+        ] {
+            let outcome = rewrite_command_outcome(normal, &[], &[]);
+            assert!(
+                matches!(outcome, RewriteOutcome::Rewritten(_)),
+                "expected rewrite for {normal}, got {outcome:?}"
+            );
+            assert_eq!(
+                canonical_attribution(normal, &outcome),
+                None,
+                "false evasion attribution on normal command: {normal}"
+            );
+        }
+
         let secret = "do-not-persist-private-reason";
         let command = format!("HZR_RAW_FIDELITY=1 HZR_RAW_FIDELITY_REASON={secret} cat README.md");
         let outcome = rewrite_command_outcome(&command, &[], &[]);
@@ -2811,9 +2983,109 @@ mod tests {
             FidelityValidation::InvalidReason
         );
         assert!(!serialized.contains(secret));
+    }
 
-        let bare = rewrite_command_outcome("cat README.md", &[], &[]);
-        assert_eq!(canonical_attribution("cat README.md", &bare), None);
+    #[test]
+    fn safe_shell_prefix_chains_rewrite_covered_tail_commands() {
+        assert_eq!(
+            rewrite_command("export RUST_LOG=debug && cargo test", &[], &[]),
+            Some("export RUST_LOG=debug && rtk cargo test".to_string())
+        );
+        assert_eq!(
+            rewrite_command("cd crates && git status", &[], &[]),
+            Some("cd crates && rtk git status".to_string())
+        );
+        assert_eq!(
+            rewrite_command("umask 022 && cargo test", &[], &[]),
+            Some("umask 022 && rtk cargo test".to_string())
+        );
+        assert_eq!(
+            rewrite_command("cd crates && cat README.md | head -50", &[], &[]),
+            Some("cd crates && rtk read README.md --head-lines 50".to_string())
+        );
+        assert_eq!(
+            rewrite_command(
+                "export FOO=1 && cd crates && umask 022 && rg -n \"foo bar\" src/",
+                &[],
+                &[]
+            ),
+            Some("export FOO=1 && cd crates && umask 022 && rtk rg -n \"foo bar\" src/".to_string())
+        );
+    }
+
+    #[test]
+    fn env_prefix_never_corrupts_quoted_assignment_values() {
+        // Регрессия #3262: backtracking ENV_PREFIX портил значения в кавычках (`D='# rtk shellcheck ...'`).
+        let unchanged = [
+            "D='# shellcheck disable=SC2034'; echo hi",
+            r#"MSG="git status --short"; echo "$MSG""#,
+            "A='cargo test && git push'; printf '%s' \"$A\"",
+        ];
+        for cmd in unchanged {
+            assert_eq!(
+                rewrite_command(cmd, &[], &[]),
+                None,
+                "quoted assignment value must not be corrupted: {cmd}"
+            );
+        }
+
+        // Но валидное присваивание перед покрываемой командой переписывается корректно.
+        assert_eq!(
+            rewrite_command("D='# shellcheck disable=SC2034' git status", &[], &[]),
+            Some("D='# shellcheck disable=SC2034' rtk git status".to_string())
+        );
+        assert_eq!(
+            rewrite_command(r#"MSG="hello world" git status"#, &[], &[]),
+            Some(r#"MSG="hello world" rtk git status"#.to_string())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_prefix_rewrite_matches_bash_execution_oracle() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Проверяем эквивалентность исполнения в реальном `/bin/sh` со stub `rtk`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_rtk = dir.path().join("rtk");
+        std::fs::write(&stub_rtk, "#!/bin/sh\nexec \"$@\"\n").expect("write stub");
+        std::fs::set_permissions(&stub_rtk, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+
+        let path_env = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let cases = [
+            "D='# shellcheck disable=SC2034'; printf '%s' \"$D\"",
+            "D='a b' env | grep '^D='",
+            r#"A="git status" B='cargo test'; printf '%s|%s' "$A" "$B""#,
+        ];
+        for cmd in cases {
+            let rewritten = rewrite_command(cmd, &[], &[]).unwrap_or_else(|| cmd.to_string());
+            let raw_out = Command::new("/bin/sh")
+                .args(["-c", cmd])
+                .env("PATH", &path_env)
+                .output()
+                .expect("run raw");
+            let new_out = Command::new("/bin/sh")
+                .args(["-c", &rewritten])
+                .env("PATH", &path_env)
+                .output()
+                .expect("run rewritten");
+            assert_eq!(
+                new_out.status.code(),
+                raw_out.status.code(),
+                "exit mismatch for {cmd} -> {rewritten}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&new_out.stdout),
+                String::from_utf8_lossy(&raw_out.stdout),
+                "stdout mismatch for {cmd} -> {rewritten}"
+            );
+        }
     }
 
     mod multiline_rewrite {

@@ -80,10 +80,16 @@ fn add_reports_what_this_invocation_did() {
     let dry = rtk_in(dir.path(), &dir, &["git", "add", "--dry-run", "d/f.txt"]);
     assert_eq!(String::from_utf8_lossy(&dry.stdout).trim(), "add 'd/f.txt'");
 
+    // Инвариант пустого успеха (US-004): тихий `git add` с exit 0 и 0 байт вывода
+    // возвращает ровно 0 байт, при этом реально индексируя файл.
     let first = rtk_in(dir.path(), &dir, &["git", "add", "d/f.txt"]);
-    assert!(String::from_utf8_lossy(&first.stdout).contains("1 file changed"));
+    assert!(first.status.success());
+    assert!(first.stdout.is_empty() && first.stderr.is_empty());
+    let staged_after = git(dir.path(), &["diff", "--cached", "--name-only"]);
+    assert_eq!(String::from_utf8_lossy(&staged_after.stdout).trim(), "d/f.txt");
     let again = rtk_in(dir.path(), &dir, &["git", "add", "d/f.txt"]);
-    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "ok (nothing new staged)");
+    assert!(again.status.success());
+    assert!(again.stdout.is_empty() && again.stderr.is_empty());
 }
 
 // #3888: `grep -h` is --no-filename, not rtk's help.

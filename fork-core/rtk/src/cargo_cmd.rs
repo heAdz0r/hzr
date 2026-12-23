@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::process::Command;
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CargoCommand {
     Build,
     Test,
@@ -19,32 +19,176 @@ pub enum CargoCommand {
     Nextest,
 }
 
-pub fn run(cmd: CargoCommand, args: &[String], verbose: u8) -> Result<()> {
+/// Разобранный вызов `cargo`: опциональный `+toolchain`, глобальные флаги до подкоманды,
+/// выбранная фильтруемая подкоманда (включая алиасы `b`/`t`/`c`) и аргументы после неё.
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCargoInvocation {
+    prefix_args: Vec<String>,
+    command: Option<CargoCommand>,
+    sub_args: Vec<String>,
+}
+
+/// Разбирает аргументы `rtk cargo ...` с поддержкой `+toolchain`, глобальных префикс-флагов
+/// (`-Z`, `--manifest-path`, `-q`, `--color`, `--config`, `-C`, `--target-dir` и др.),
+/// встроенных алиасов (`t`/`b`/`c`/`r`) и сохранением `--`.
+fn parse_cargo_invocation(args: &[String]) -> ParsedCargoInvocation {
+    let mut prefix_args = Vec::new();
+    let mut i = 0usize;
+
+    // Ведущий селектор toolchain (`+nightly`, `+1.82.0`).
+    if let Some(first) = args.first() {
+        if first.starts_with('+') && first.len() > 1 {
+            prefix_args.push(first.clone());
+            i = 1;
+        }
+    }
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return ParsedCargoInvocation {
+                prefix_args: Vec::new(),
+                command: None,
+                sub_args: args.to_vec(),
+            };
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return ParsedCargoInvocation {
+                prefix_args: Vec::new(),
+                command: None,
+                sub_args: args.to_vec(),
+            };
+        }
+        if matches!(
+            arg,
+            "-Z" | "--manifest-path" | "--color" | "--config" | "-C" | "--target-dir"
+        ) {
+            prefix_args.push(args[i].clone());
+            if i + 1 < args.len() {
+                prefix_args.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg.starts_with("--manifest-path=")
+            || arg.starts_with("--color=")
+            || arg.starts_with("--config=")
+            || arg.starts_with("--target-dir=")
+            || (arg.starts_with("-Z") && arg.len() > 2)
+            || (arg.starts_with("-C") && arg.len() > 2)
+            || matches!(
+                arg,
+                "-q" | "--quiet" | "--verbose" | "--frozen" | "--locked" | "--offline"
+            )
+            || (arg.starts_with("-v") && arg[1..].bytes().all(|b| b == b'v'))
+        {
+            prefix_args.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            // Неизвестный глобальный флаг — отдаём напрямую в passthrough.
+            return ParsedCargoInvocation {
+                prefix_args: Vec::new(),
+                command: None,
+                sub_args: args.to_vec(),
+            };
+        }
+
+        let command = match arg {
+            "build" | "b" => Some(CargoCommand::Build),
+            "test" | "t" => Some(CargoCommand::Test),
+            "clippy" => Some(CargoCommand::Clippy),
+            "check" | "c" => Some(CargoCommand::Check),
+            "install" => Some(CargoCommand::Install),
+            "nextest" => Some(CargoCommand::Nextest),
+            _ => None,
+        };
+        return match command {
+            Some(cmd) => ParsedCargoInvocation {
+                prefix_args,
+                command: Some(cmd),
+                sub_args: args[i + 1..].to_vec(),
+            },
+            None => ParsedCargoInvocation {
+                prefix_args: Vec::new(),
+                command: None,
+                sub_args: args.to_vec(),
+            },
+        };
+    }
+
+    ParsedCargoInvocation {
+        prefix_args: Vec::new(),
+        command: None,
+        sub_args: args.to_vec(),
+    }
+}
+
+/// Единая точка входа из CLI `rtk cargo <args...>`: восстанавливает `--` после clap,
+/// разбирает `+toolchain`, глобальные флаги и алиасы `b`/`t`/`c`/`r`.
+pub fn run_cli(raw_args: &[String], verbose: u8) -> Result<()> {
+    let args = crate::args_utils::restore_double_dash(raw_args);
+    let parsed = parse_cargo_invocation(&args);
+    match parsed.command {
+        Some(cmd) => run_with_prefix(cmd, &parsed.prefix_args, &parsed.sub_args, verbose),
+        None => {
+            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            run_passthrough(&os_args, verbose)
+        }
+    }
+}
+
+pub fn run_with_prefix(
+    cmd: CargoCommand,
+    prefix_args: &[String],
+    args: &[String],
+    verbose: u8,
+) -> Result<()> {
     match cmd {
-        CargoCommand::Build => run_build(args, verbose),
-        CargoCommand::Test => run_test(args, verbose),
-        CargoCommand::Clippy => run_clippy(args, verbose),
-        CargoCommand::Check => run_check(args, verbose),
-        CargoCommand::Install => run_install(args, verbose),
-        CargoCommand::Nextest => run_nextest(args, verbose),
+        CargoCommand::Build => run_build(prefix_args, args, verbose),
+        CargoCommand::Test => run_test(prefix_args, args, verbose),
+        CargoCommand::Clippy => run_clippy(prefix_args, args, verbose),
+        CargoCommand::Check => run_check(prefix_args, args, verbose),
+        CargoCommand::Install => run_install(prefix_args, args, verbose),
+        CargoCommand::Nextest => run_nextest(prefix_args, args, verbose),
     }
 }
 
 /// Generic cargo command runner with filtering
-fn run_cargo_filtered<F>(subcommand: &str, args: &[String], verbose: u8, filter_fn: F) -> Result<()>
+fn run_cargo_filtered<F>(
+    prefix_args: &[String],
+    subcommand: &str,
+    args: &[String],
+    verbose: u8,
+    filter_fn: F,
+) -> Result<()>
 where
     F: Fn(&str) -> String,
 {
     let timer = tracking::TimedExecution::start();
 
     let mut cmd = Command::new("cargo");
+    cmd.args(prefix_args);
     cmd.arg(subcommand);
     for arg in args {
         cmd.arg(arg);
     }
 
+    let prefix_display = if prefix_args.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", prefix_args.join(" "))
+    };
     if verbose > 0 {
-        eprintln!("Running: cargo {} {}", subcommand, args.join(" "));
+        eprintln!(
+            "Running: cargo {}{} {}",
+            prefix_display,
+            subcommand,
+            args.join(" ")
+        );
     }
 
     let output = cmd
@@ -52,17 +196,32 @@ where
         .with_context(|| format!("Failed to run cargo {}", subcommand))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = format!("{}\n{}", stdout, stderr);
+    let raw = crate::utils::make_raw(&stdout, &stderr);
 
     let exit_code = output // upstream sync: tee integration
         .status
         .code()
         .unwrap_or(if output.status.success() { 0 } else { 1 });
+
+    // Инвариант пустого успеха (US-004): тихий `cargo -q check` с 0 байт возвращает 0 байт.
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("cargo {}{} {}", prefix_display, subcommand, args.join(" ")),
+            &format!(
+                "rtk cargo {}{} {}",
+                prefix_display,
+                subcommand,
+                args.join(" ")
+            ),
+            "",
+            "",
+        );
+        return Ok(());
+    }
+
     // Two invariants applied centrally for every cargo subcommand: a compacted
     // summary never costs more tokens than the raw output, and it never reads
-    // green next to a non-zero child exit. A tiny `cargo test` run and a
-    // compile error that the parser could not attribute both used to violate one
-    // of them.
+    // green next to a non-zero child exit.
     let filtered = filter_fn(&raw);
     let filtered =
         crate::guard::guard_exit(&raw, exit_code, &format!("cargo {}", subcommand), &filtered);
@@ -72,13 +231,18 @@ where
     // upstream sync: tee
     {
         println!("{}\n{}", filtered, hint);
-    } else {
+    } else if !filtered.is_empty() {
         println!("{}", filtered);
     }
 
     timer.track(
-        &format!("cargo {} {}", subcommand, args.join(" ")),
-        &format!("rtk cargo {} {}", subcommand, args.join(" ")),
+        &format!("cargo {}{} {}", prefix_display, subcommand, args.join(" ")),
+        &format!(
+            "rtk cargo {}{} {}",
+            prefix_display,
+            subcommand,
+            args.join(" ")
+        ),
         &raw,
         &filtered,
     );
@@ -91,6 +255,7 @@ where
 }
 
 fn run_cargo_filtered_with_exit<F>(
+    prefix_args: &[String],
     subcommand: &str,
     args: &[String],
     verbose: u8,
@@ -101,10 +266,20 @@ where
 {
     let timer = tracking::TimedExecution::start();
     let mut cmd = Command::new("cargo");
-    cmd.arg(subcommand).args(args);
+    cmd.args(prefix_args).arg(subcommand).args(args);
 
+    let prefix_display = if prefix_args.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", prefix_args.join(" "))
+    };
     if verbose > 0 {
-        eprintln!("Running: cargo {} {}", subcommand, args.join(" "));
+        eprintln!(
+            "Running: cargo {}{} {}",
+            prefix_display,
+            subcommand,
+            args.join(" ")
+        );
     }
 
     let output = cmd
@@ -112,8 +287,24 @@ where
         .with_context(|| format!("Failed to run cargo {}", subcommand))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = format!("{}\n{}", stdout, stderr);
+    let raw = crate::utils::make_raw(&stdout, &stderr);
     let exit_code = crate::stream::status_to_exit_code(output.status);
+
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("cargo {}{} {}", prefix_display, subcommand, args.join(" ")),
+            &format!(
+                "rtk cargo {}{} {}",
+                prefix_display,
+                subcommand,
+                args.join(" ")
+            ),
+            "",
+            "",
+        );
+        return Ok(());
+    }
+
     let filtered = filter_fn(&raw, exit_code);
     let filtered =
         crate::guard::guard_exit(&raw, exit_code, &format!("cargo {}", subcommand), &filtered);
@@ -122,13 +313,18 @@ where
     if let Some(hint) = crate::tee::tee_and_hint(&raw, &format!("cargo_{}", subcommand), exit_code)
     {
         println!("{}\n{}", filtered, hint);
-    } else {
+    } else if !filtered.is_empty() {
         println!("{}", filtered);
     }
 
     timer.track(
-        &format!("cargo {} {}", subcommand, args.join(" ")),
-        &format!("rtk cargo {} {}", subcommand, args.join(" ")),
+        &format!("cargo {}{} {}", prefix_display, subcommand, args.join(" ")),
+        &format!(
+            "rtk cargo {}{} {}",
+            prefix_display,
+            subcommand,
+            args.join(" ")
+        ),
         &raw,
         &filtered,
     );
@@ -154,17 +350,21 @@ fn has_json_message_format(args: &[String]) -> bool {
     json
 }
 
-fn run_build(args: &[String], verbose: u8) -> Result<()> {
+fn run_build(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
     if has_json_message_format(args) {
-        return run_cargo_filtered_with_exit("build", args, verbose, |output, exit_code| {
-            filter_cargo_build_labeled(output, "build", exit_code)
-        });
+        return run_cargo_filtered_with_exit(
+            prefix_args,
+            "build",
+            args,
+            verbose,
+            |output, exit_code| filter_cargo_build_labeled(output, "build", exit_code),
+        );
     }
-    run_cargo_filtered("build", args, verbose, filter_cargo_build)
+    run_cargo_filtered(prefix_args, "build", args, verbose, filter_cargo_build)
 }
 
-fn run_test(args: &[String], verbose: u8) -> Result<()> {
-    run_cargo_filtered("test", args, verbose, |raw| {
+fn run_test(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
+    run_cargo_filtered(prefix_args, "test", args, verbose, |raw| {
         if verbose > 0 {
             filter_cargo_test_verbose(raw)
         } else {
@@ -173,30 +373,35 @@ fn run_test(args: &[String], verbose: u8) -> Result<()> {
     })
 }
 
-fn run_clippy(args: &[String], verbose: u8) -> Result<()> {
+fn run_clippy(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
     if has_json_message_format(args) {
-        return run_cargo_filtered_with_exit("clippy", args, verbose, filter_cargo_clippy_json);
+        return run_cargo_filtered_with_exit(
+            prefix_args,
+            "clippy",
+            args,
+            verbose,
+            filter_cargo_clippy_json,
+        );
     }
-    run_cargo_filtered("clippy", args, verbose, filter_cargo_clippy)
+    run_cargo_filtered(prefix_args, "clippy", args, verbose, filter_cargo_clippy)
 }
 
-fn run_check(args: &[String], verbose: u8) -> Result<()> {
-    if has_json_message_format(args) {
-        return run_cargo_filtered_with_exit("check", args, verbose, |output, exit_code| {
-            filter_cargo_build_labeled(output, "check", exit_code)
-        });
-    }
-    run_cargo_filtered_with_exit("check", args, verbose, |output, exit_code| {
-        filter_cargo_build_labeled(output, "check", exit_code)
-    })
+fn run_check(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
+    run_cargo_filtered_with_exit(
+        prefix_args,
+        "check",
+        args,
+        verbose,
+        |output, exit_code| filter_cargo_build_labeled(output, "check", exit_code),
+    )
 }
 
-fn run_install(args: &[String], verbose: u8) -> Result<()> {
-    run_cargo_filtered("install", args, verbose, filter_cargo_install)
+fn run_install(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
+    run_cargo_filtered(prefix_args, "install", args, verbose, filter_cargo_install)
 }
 
-fn run_nextest(args: &[String], verbose: u8) -> Result<()> {
-    run_cargo_filtered("nextest", args, verbose, filter_cargo_nextest)
+fn run_nextest(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
+    run_cargo_filtered(prefix_args, "nextest", args, verbose, filter_cargo_nextest)
 }
 
 /// Format crate name + version into a display string
@@ -210,8 +415,9 @@ fn format_crate_info(name: &str, version: &str, fallback: &str) -> String {
     }
 }
 
-/// Filter cargo install output - strip dep compilation, keep installed/replaced/errors
+/// Filter cargo install output - strip ANSI & dep compilation, keep installed/replaced/errors
 fn filter_cargo_install(output: &str) -> String {
+    let cleaned = crate::utils::strip_ansi(output);
     let mut errors: Vec<String> = Vec::new();
     let mut error_count = 0;
     let mut compiled = 0;
@@ -223,7 +429,7 @@ fn filter_cargo_install(output: &str) -> String {
     let mut already_installed = false;
     let mut ignored_line = String::new();
 
-    for line in output.lines() {
+    for line in cleaned.lines() {
         let trimmed = line.trim_start();
 
         // Strip noise: dep compilation, downloading, locking, etc.
@@ -382,28 +588,81 @@ fn filter_cargo_install(output: &str) -> String {
     result
 }
 
-/// Push a completed failure block (header + body) into the failures list, then clear the buffers.
-fn flush_failure_block(header: &mut String, body: &mut Vec<String>, failures: &mut Vec<String>) {
+/// Извлекает стабильный идентификатор теста из строки статуса nextest (`... [ 0.01s] crate::test`).
+fn nextest_test_key(trimmed: &str) -> Option<String> {
+    let (_, after_bracket) = trimmed.split_once(']')?;
+    let name = after_bracket.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Убирает префикс ретрая `TRY N ` (если он есть), возвращая статусную часть (`FAIL ...`, `PASS ...`, `TIMEOUT ...`).
+fn strip_nextest_try_prefix(trimmed: &str) -> &str {
+    if let Some(rest) = trimmed.strip_prefix("TRY ") {
+        if let Some((digits, tail)) = rest.split_once(' ') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return tail.trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
+/// Сохраняет завершённый блок сбоя/таймаута; для повторных попыток одного и того же теста
+/// заменяет предыдущую запись, оставляя только последнюю попытку.
+fn flush_nextest_failure_block(
+    header: &mut String,
+    body: &mut Vec<String>,
+    failures: &mut Vec<(Option<String>, String)>,
+) {
     if header.is_empty() {
         return;
+    }
+    let key = nextest_test_key(header);
+    if let Some(ref k) = key {
+        failures.retain(|(existing, _)| existing.as_deref() != Some(k.as_str()));
     }
     let mut block = header.clone();
     if !body.is_empty() {
         block.push('\n');
         block.push_str(&body.join("\n"));
     }
-    failures.push(block);
+    failures.push((key, block));
     header.clear();
     body.clear();
 }
 
-/// Filter cargo nextest output - show failures + compact summary
+/// Извлекает целочисленный счётчик перед указанной меткой (`passed`, `failed`, `timed out`, `skipped`).
+fn extract_nextest_count(rest: &str, label: &str) -> u32 {
+    let bytes = rest.as_bytes();
+    let label_bytes = label.as_bytes();
+    let mut pos = 0;
+    while let Some(found) = rest[pos..].find(label) {
+        let abs = pos + found;
+        let before = rest[..abs].trim_end();
+        let num_start = before
+            .rfind(|c: char| !c.is_ascii_digit())
+            .map_or(0, |idx| idx + 1);
+        let digits = &before[num_start..];
+        let after_idx = abs + label_bytes.len();
+        let valid_after = bytes
+            .get(after_idx)
+            .is_none_or(|b| !b.is_ascii_alphabetic());
+        if !digits.is_empty() && valid_after {
+            if let Ok(val) = digits.parse::<u32>() {
+                return val;
+            }
+        }
+        pos = abs + label_bytes.len();
+    }
+    0
+}
+
+/// Filter cargo nextest output - show last retry failures/timeouts + compact summary
 fn filter_cargo_nextest(output: &str) -> String {
-    static SUMMARY_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let summary_re = SUMMARY_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"Summary \[\s*([\d.]+)s\]\s+(\d+) tests? run:\s+(\d+) passed(?:,\s+(\d+) failed)?(?:,\s+(\d+) skipped)?"
-        ).expect("invalid nextest summary regex")
+    static SUMMARY_HEAD_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let summary_head_re = SUMMARY_HEAD_RE.get_or_init(|| {
+        regex::Regex::new(r"Summary \[\s*([\d.]+)s\]\s+(\d+) tests? run:\s+(.+)")
+            .expect("invalid nextest summary regex")
     });
 
     static STARTING_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -412,7 +671,8 @@ fn filter_cargo_nextest(output: &str) -> String {
             .expect("invalid nextest starting regex")
     });
 
-    let mut failures: Vec<String> = Vec::new();
+    let cleaned = crate::utils::strip_ansi(output);
+    let mut failures: Vec<(Option<String>, String)> = Vec::new();
     let mut in_failure_block = false;
     let mut past_summary = false;
     let mut current_failure_header = String::new();
@@ -421,7 +681,7 @@ fn filter_cargo_nextest(output: &str) -> String {
     let mut binaries: u32 = 0;
     let mut has_cancel_line = false;
 
-    for line in output.lines() {
+    for line in cleaned.lines() {
         let trimmed = line.trim();
 
         // Strip compilation noise
@@ -455,24 +715,28 @@ fn filter_cargo_nextest(output: &str) -> String {
             continue;
         }
 
-        // Strip PASS lines
-        if trimmed.starts_with("PASS") {
+        let status_part = strip_nextest_try_prefix(trimmed);
+
+        // Прошедший тест (включая `TRY N PASS` / `FLAKY`): удаляем его прошлую неудачную попытку.
+        if status_part.starts_with("PASS") || status_part.starts_with("FLAKY") {
             if in_failure_block {
-                flush_failure_block(
+                flush_nextest_failure_block(
                     &mut current_failure_header,
                     &mut current_failure_body,
                     &mut failures,
                 );
                 in_failure_block = false;
             }
+            if let Some(key) = nextest_test_key(trimmed) {
+                failures.retain(|(existing, _)| existing.as_deref() != Some(key.as_str()));
+            }
             continue;
         }
 
-        // Detect FAIL lines
-        if trimmed.starts_with("FAIL") {
-            // Close previous failure block if any
+        // Сохраняем FAIL и TIMEOUT (включая ретраи `TRY N FAIL` / `TRY N TIMEOUT`).
+        if status_part.starts_with("FAIL") || status_part.starts_with("TIMEOUT") {
             if in_failure_block {
-                flush_failure_block(
+                flush_nextest_failure_block(
                     &mut current_failure_header,
                     &mut current_failure_body,
                     &mut failures,
@@ -498,7 +762,7 @@ fn filter_cargo_nextest(output: &str) -> String {
         if trimmed.starts_with("Summary") {
             summary_line = trimmed.to_string();
             if in_failure_block {
-                flush_failure_block(
+                flush_nextest_failure_block(
                     &mut current_failure_header,
                     &mut current_failure_body,
                     &mut failures,
@@ -517,7 +781,7 @@ fn filter_cargo_nextest(output: &str) -> String {
 
     // Close last failure block
     if in_failure_block {
-        flush_failure_block(
+        flush_nextest_failure_block(
             &mut current_failure_header,
             &mut current_failure_body,
             &mut failures,
@@ -525,20 +789,13 @@ fn filter_cargo_nextest(output: &str) -> String {
     }
 
     // Parse summary with regex
-    if let Some(caps) = summary_re.captures(&summary_line) {
+    if let Some(caps) = summary_head_re.captures(&summary_line) {
         let duration = caps.get(1).map_or("?", |m| m.as_str());
-        let passed: u32 = caps
-            .get(3)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let failed: u32 = caps
-            .get(4)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
-        let skipped: u32 = caps
-            .get(5)
-            .and_then(|m| m.as_str().parse().ok())
-            .unwrap_or(0);
+        let rest = caps.get(3).map_or("", |m| m.as_str());
+        let passed = extract_nextest_count(rest, "passed");
+        let failed = extract_nextest_count(rest, "failed");
+        let timed_out = extract_nextest_count(rest, "timed out");
+        let skipped = extract_nextest_count(rest, "skipped");
 
         let binary_text = if binaries == 1 {
             "1 binary".to_string()
@@ -548,7 +805,7 @@ fn filter_cargo_nextest(output: &str) -> String {
             String::new()
         };
 
-        if failed == 0 {
+        if failed == 0 && timed_out == 0 && failures.is_empty() {
             // All pass - compact single line
             let mut parts = vec![format!("{} passed", passed)];
             if skipped > 0 {
@@ -562,10 +819,10 @@ fn filter_cargo_nextest(output: &str) -> String {
             return format!("✓ cargo nextest: {} ({})", parts.join(", "), meta);
         }
 
-        // With failures - show failure details then summary
+        // With failures/timeouts - show failure details then summary
         let mut result = String::new();
 
-        for failure in &failures {
+        for (_, failure) in &failures {
             result.push_str(failure);
             result.push('\n');
         }
@@ -577,6 +834,9 @@ fn filter_cargo_nextest(output: &str) -> String {
         let mut summary_parts = vec![format!("{} passed", passed)];
         if failed > 0 {
             summary_parts.push(format!("{} failed", failed));
+        }
+        if timed_out > 0 {
+            summary_parts.push(format!("{} timed out", timed_out));
         }
         if skipped > 0 {
             summary_parts.push(format!("{} skipped", skipped));
@@ -598,7 +858,7 @@ fn filter_cargo_nextest(output: &str) -> String {
     // Fallback: if summary regex didn't match, show what we have
     if !failures.is_empty() {
         let mut result = String::new();
-        for failure in &failures {
+        for (_, failure) in &failures {
             result.push_str(failure);
             result.push('\n');
         }
@@ -2265,5 +2525,79 @@ warning: unused variable: `y` [unused_variables]\n  --> src/lib.rs:20:9\n\
             "header should reflect 2 warnings: {}",
             result
         );
+    }
+
+    #[test]
+    fn test_parse_cargo_invocation_toolchain_global_flags_and_aliases() {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let parsed = parse_cargo_invocation(&owned(&[
+            "+nightly",
+            "-Z",
+            "unstable-options",
+            "--manifest-path",
+            "crates/a/Cargo.toml",
+            "-q",
+            "t",
+            "--",
+            "--nocapture",
+        ]));
+        assert_eq!(parsed.command, Some(CargoCommand::Test));
+        assert_eq!(
+            parsed.prefix_args,
+            owned(&[
+                "+nightly",
+                "-Z",
+                "unstable-options",
+                "--manifest-path",
+                "crates/a/Cargo.toml",
+                "-q"
+            ])
+        );
+        assert_eq!(parsed.sub_args, owned(&["--", "--nocapture"]));
+
+        assert_eq!(
+            parse_cargo_invocation(&owned(&["b", "--release"])).command,
+            Some(CargoCommand::Build)
+        );
+        assert_eq!(
+            parse_cargo_invocation(&owned(&["c", "--all-targets"])).command,
+            Some(CargoCommand::Check)
+        );
+        // `r` / `run` идёт через passthrough, чтобы не ломать вывод пользовательской программы.
+        assert_eq!(parse_cargo_invocation(&owned(&["r", "--", "--flag"])).command, None);
+    }
+
+    #[test]
+    fn test_filter_cargo_install_strips_ansi() {
+        let raw = "\x1b[1;32m   Compiling\x1b[0m foo v0.1.0\n\
+                   \x1b[1;32m  Installing\x1b[0m ripgrep v14.1.0\n\
+                   \x1b[1;32m    Finished\x1b[0m release\n";
+        let out = filter_cargo_install(raw);
+        assert!(out.contains("ripgrep v14.1.0"), "{out}");
+        assert!(!out.contains('\x1b'), "{out}");
+    }
+
+    #[test]
+    fn test_filter_cargo_nextest_keeps_only_last_retry_and_preserves_timeouts() {
+        let raw = "\
+Starting 3 tests across 1 binary
+TRY 1 FAIL [ 0.010s] my_crate::flaky_pass
+  attempt 1 failure
+TRY 2 PASS [ 0.011s] my_crate::flaky_pass
+TRY 1 FAIL [ 0.012s] my_crate::always_fail
+  first attempt detail
+TRY 2 FAIL [ 0.013s] my_crate::always_fail
+  final attempt detail
+TIMEOUT [ 60.001s] my_crate::hangs
+  killed after 60s
+Summary [ 60.050s] 3 tests run: 1 passed, 1 failed, 1 timed out
+";
+        let out = filter_cargo_nextest(raw);
+        assert!(!out.contains("flaky_pass"), "recovered retry must be dropped: {out}");
+        assert!(!out.contains("first attempt detail"), "earlier retry must be replaced: {out}");
+        assert!(out.contains("final attempt detail"), "last retry must be kept: {out}");
+        assert!(out.contains("TIMEOUT [ 60.001s] my_crate::hangs"), "timeout must be kept: {out}");
+        assert!(out.contains("1 timed out"), "timeout summary must be kept: {out}");
     }
 }

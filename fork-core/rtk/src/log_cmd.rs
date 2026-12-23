@@ -53,12 +53,18 @@ pub fn run_stdin_str(content: &str) -> String {
 }
 
 fn analyze_logs(content: &str) -> String {
+    if content.trim().is_empty() {
+        return String::new();
+    }
+
     let mut result = Vec::new();
     let mut error_counts: HashMap<String, usize> = HashMap::new();
     let mut warn_counts: HashMap<String, usize> = HashMap::new();
     let mut info_counts: HashMap<String, usize> = HashMap::new();
+    let mut other_counts: HashMap<String, usize> = HashMap::new();
     let mut unique_errors: Vec<String> = Vec::new();
     let mut unique_warnings: Vec<String> = Vec::new();
+    let mut unique_other: Vec<String> = Vec::new();
 
     // Patterns to normalize log messages
     let timestamp_re =
@@ -71,6 +77,9 @@ fn analyze_logs(content: &str) -> String {
     let path_re = Regex::new(r"/[\w./\-]+").unwrap();
 
     for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let line_lower = line.to_lowercase();
 
         // Normalize for deduplication
@@ -95,6 +104,13 @@ fn analyze_logs(content: &str) -> String {
             *count += 1;
         } else if line_lower.contains("info") {
             *info_counts.entry(normalized).or_insert(0) += 1;
+        } else {
+            // Учитываем и сэмплируем неклассифицированные строки без ключевых слов уровня (#5282).
+            let count = other_counts.entry(normalized).or_insert(0);
+            if *count == 0 {
+                unique_other.push(line.to_string());
+            }
+            *count += 1;
         }
     }
 
@@ -102,6 +118,7 @@ fn analyze_logs(content: &str) -> String {
     let total_errors: usize = error_counts.values().sum();
     let total_warnings: usize = warn_counts.values().sum();
     let total_info: usize = info_counts.values().sum();
+    let total_other: usize = other_counts.values().sum();
 
     result.push("📊 Log Summary".to_string());
     result.push(format!(
@@ -115,6 +132,13 @@ fn analyze_logs(content: &str) -> String {
         warn_counts.len()
     ));
     result.push(format!("   ℹ️  {} info messages", total_info));
+    if total_other > 0 {
+        result.push(format!(
+            "   📝 {} other lines ({} unique)",
+            total_other,
+            other_counts.len()
+        ));
+    }
     result.push(String::new());
 
     // Errors with counts
@@ -196,6 +220,46 @@ fn analyze_logs(content: &str) -> String {
                 warn_list.len() - 5
             ));
         }
+        result.push(String::new());
+    }
+
+    // Сэмпл неклассифицированных строк (#5282) — чтобы логи без уровней не пропадали бесследно.
+    if !unique_other.is_empty() {
+        result.push("📝 OTHER (sample):".to_string());
+
+        let mut other_list: Vec<_> = other_counts.iter().collect();
+        other_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+
+        for (normalized, count) in other_list.iter().take(5) {
+            let original = unique_other
+                .iter()
+                .find(|o| {
+                    &normalize_log_line(o, &timestamp_re, &uuid_re, &hex_re, &num_re, &path_re)
+                        == *normalized
+                })
+                .map(|s| s.as_str())
+                .unwrap_or(normalized);
+
+            let truncated = if original.len() > 100 {
+                let t: String = original.chars().take(97).collect();
+                format!("{}...", t)
+            } else {
+                original.to_string()
+            };
+
+            if **count > 1 {
+                result.push(format!("   [×{}] {}", count, truncated));
+            } else {
+                result.push(format!("   {}", truncated));
+            }
+        }
+
+        if other_list.len() > 5 {
+            result.push(format!(
+                "   ... +{} more unique other lines",
+                other_list.len() - 5
+            ));
+        }
     }
 
     result.join("\n")
@@ -246,5 +310,20 @@ mod tests {
         let result = analyze_logs(&logs);
         // Should not panic even with very long multi-byte messages
         assert!(result.contains("ERRORS"));
+    }
+
+    #[test]
+    fn test_analyze_logs_counts_and_samples_unclassified_lines() {
+        let logs = "\
+GET /health 200
+GET /health 200
+GET /health 200
+POST /api/items 201
+";
+        let result = analyze_logs(logs);
+        assert!(result.contains("4 other lines (2 unique)"), "{result}");
+        assert!(result.contains("OTHER (sample)"), "{result}");
+        assert!(result.contains("[×3] GET /health 200"), "{result}");
+        assert!(result.contains("POST /api/items 201"), "{result}");
     }
 }

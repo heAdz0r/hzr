@@ -137,21 +137,17 @@ pub fn extract_json_object(input: &str) -> Option<&str> {
         // Walk backward to find opening brace of this object
         input[..pos].rfind('{').unwrap_or(0)
     } else {
-        // Fallback: find first `{` on its own line or after whitespace
+        // Запасной путь: ищем первую строку, начинающуюся с `{`, с точным байтовым смещением
+        // для LF, CRLF и ведущих пробелов.
         let mut found_start = None;
-        for (idx, line) in input.lines().enumerate() {
-            let trimmed = line.trim();
+        let mut offset = 0usize;
+        for line in input.split_inclusive('\n') {
+            let trimmed = line.trim_start();
             if trimmed.starts_with('{') {
-                // Calculate byte offset
-                found_start = Some(
-                    input[..]
-                        .lines()
-                        .take(idx)
-                        .map(|l| l.len() + 1)
-                        .sum::<usize>(),
-                );
+                found_start = Some(offset + (line.len() - trimmed.len()));
                 break;
             }
+            offset += line.len();
         }
         found_start?
     };
@@ -333,5 +329,14 @@ Scope: all 6 workspace projects
     fn test_extract_json_object_mixed_multibyte_nested() {
         let input = r#"{"results": [{"名前": "テスト1", "data": {"emoji": "🚀"}}]}"#;
         assert_eq!(extract_json_object(input), Some(input));
+    }
+
+    #[test]
+    fn test_extract_json_object_crlf_prefix_and_indent() {
+        let input = "banner line 1\r\nbanner line 2\r\n  {\"ok\": true, \"count\": 7}\r\ntrailer\r\n";
+        assert_eq!(
+            extract_json_object(input),
+            Some("{\"ok\": true, \"count\": 7}")
+        );
     }
 }

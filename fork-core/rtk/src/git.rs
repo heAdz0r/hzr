@@ -634,24 +634,34 @@ const BLOB_EXACT_BYTES: usize = 24 * 1024;
 /// Lines shown from a larger UTF-8 blob.
 const BLOB_WINDOW_LINES: usize = 400;
 
-/// The single `rev:path` operand of a `git show`, and whether `git cat-file -t`
-/// confirms it names a blob. Flags or several operands go the ordinary way.
-/// Asking git replaces a flag-grammar guess that misread colon-carrying flag
-/// values; a tree or a missing path is still shown exactly. (0.11.0, US-013,
-/// upstream 533b964)
+/// Проверяет, похож ли аргумент на "голый" хеш объекта git (4..=64 hex-символов).
+fn looks_like_hex_object_id(arg: &str) -> bool {
+    (4..=64).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The single `rev:path`, `<rev>^{blob}`, or bare blob SHA operand of a `git show`,
+/// confirmed via `git cat-file -t`. Flags or several operands go the ordinary way.
+/// (#4823: поддержка bare blob SHA и синтаксиса `<rev>^{blob}`.)
 fn blob_show_target(args: &[String], global_args: &[String]) -> Option<(String, bool)> {
     let mut operands = args.iter().filter(|a| !a.starts_with('-'));
     let candidate = operands.next()?;
     if operands.next().is_some() || args.iter().any(|a| a.starts_with('-')) {
         return None;
     }
-    if !is_blob_show_arg(candidate) {
+    let explicit_blob_syntax = is_blob_show_arg(candidate);
+    let bare_sha = !explicit_blob_syntax && !candidate.starts_with('-') && looks_like_hex_object_id(candidate);
+    if !explicit_blob_syntax && !bare_sha {
         return None;
     }
     let is_blob = git_cmd(global_args)
         .args(["cat-file", "-t", candidate])
         .output()
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"blob");
+    // Голый SHA перенаправляется в show_blob только если git подтвердил тип `blob`;
+    // для коммита/тега/дерева продолжаем обычную обработку `git show`.
+    if bare_sha && !is_blob {
+        return None;
+    }
     Some((candidate.clone(), is_blob))
 }
 
@@ -711,9 +721,10 @@ fn show_blob(
     Ok(())
 }
 
-/// fix #248: detect `rev:path` style arguments while ignoring flags like `--pretty=format:...`
+/// Определяет синтаксис обращения к blob (`rev:path` или `<rev>^{blob}`),
+/// игнорируя флаги вроде `--pretty=format:...` (#248, #4823).
 fn is_blob_show_arg(arg: &str) -> bool {
-    !arg.starts_with('-') && arg.contains(':')
+    !arg.starts_with('-') && (arg.contains(':') || arg.ends_with("^{blob}"))
 }
 
 /// Compact a diff so the whole rendering fits what the host shows the model. (0.10.0)
@@ -1537,17 +1548,13 @@ fn filter_status_with_args(output: &str) -> String {
             continue;
         }
 
-        // Special case: clean working tree
-        if trimmed.contains("nothing to commit") && trimmed.contains("working tree clean") {
-            result.push(trimmed.to_string());
-            break;
-        }
-
+        // Не прерываем цикл на строке с "nothing to commit" / "working tree clean",
+        // иначе путь или имя файла с таким текстом оборвёт вывод остальных строк.
         result.push(line.to_string());
     }
 
     if result.is_empty() {
-        "ok ✓".to_string()
+        String::new()
     } else {
         result.join("\n")
     }
@@ -1716,14 +1723,24 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<()> {
         eprintln!("git add executed");
     }
 
-    let raw_output = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let add_stdout = String::from_utf8_lossy(&output.stdout);
+    let add_stderr = String::from_utf8_lossy(&output.stderr);
+    let raw_output = crate::utils::make_raw(&add_stdout, &add_stderr);
 
     if output.status.success() {
-        // Count what was added
+        // Инвариант пустого успеха (US-004): если команда завершилась с кодом 0 и 0 байт вывода,
+        // возвращаем ровно 0 байт вместо синтетического `ok ✓`.
+        if output.stdout.is_empty() && output.stderr.is_empty() {
+            timer.track(
+                &format!("git add {}", args.join(" ")),
+                &format!("rtk git add {}", args.join(" ")),
+                "",
+                "",
+            );
+            return Ok(());
+        }
+
+        // Count what was added when git emitted warnings/notices
         let status_output = git_cmd(global_args)
             .args(["diff", "--cached", "--stat", "--shortstat"])
             .output()
@@ -1745,13 +1762,16 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<()> {
             }
         };
 
-        println!("{}", compact);
+        let shown = crate::guard::never_worse(&raw_output, &compact);
+        if !shown.is_empty() {
+            println!("{}", shown);
+        }
 
         timer.track(
             &format!("git add {}", args.join(" ")),
             &format!("rtk git add {}", args.join(" ")),
             &raw_output,
-            &compact,
+            shown,
         );
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1784,9 +1804,19 @@ fn run_commit(message: &str, verbose: u8, global_args: &[String]) -> Result<()> 
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw_output = format!("{}\n{}", stdout, stderr);
+    let raw_output = crate::utils::make_raw(&stdout, &stderr);
 
     if output.status.success() {
+        // Инвариант пустого успеха (US-004): тихий успех (например `git commit -q`) даёт 0 байт.
+        if output.stdout.is_empty() && output.stderr.is_empty() {
+            timer.track(
+                &format!("git commit -m \"{}\"", message),
+                "rtk git commit",
+                "",
+                "",
+            );
+            return Ok(());
+        }
         // The hash is the last whitespace-separated token inside the brackets.
         let compact = if let Some(line) = stdout.lines().next() {
             if let Some(bracket_end) = line.find(']') {
@@ -1805,13 +1835,16 @@ fn run_commit(message: &str, verbose: u8, global_args: &[String]) -> Result<()> 
             "ok ✓".to_string()
         };
 
-        println!("{}", compact);
+        let shown = crate::guard::never_worse(&raw_output, &compact);
+        if !shown.is_empty() {
+            println!("{}", shown);
+        }
 
         timer.track(
             &format!("git commit -m \"{}\"", message),
             "rtk git commit",
             &raw_output,
-            &compact,
+            shown,
         );
     } else {
         timer.track(
@@ -1846,16 +1879,28 @@ fn run_push(args: &[String], verbose: u8, global_args: &[String]) -> Result<()> 
     let raw = format!("{}{}", stdout, stderr);
 
     if output.status.success() {
+        // Инвариант пустого успеха (US-004): тихий `git push -q` возвращает 0 байт.
+        if output.stdout.is_empty() && output.stderr.is_empty() {
+            timer.track(
+                &format!("git push {}", args.join(" ")),
+                &format!("rtk git push {}", args.join(" ")),
+                "",
+                "",
+            );
+            return Ok(());
+        }
         // 0.9.4: the server's merge-request link survives the compaction
         let compact = compact_push_output(&stderr);
-
-        println!("{}", compact);
+        let shown = crate::guard::never_worse(&raw, &compact);
+        if !shown.is_empty() {
+            println!("{}", shown);
+        }
 
         timer.track(
             &format!("git push {}", args.join(" ")),
             &format!("rtk git push {}", args.join(" ")),
             &raw,
-            &compact,
+            shown,
         );
     } else {
         timer.track(
@@ -1950,9 +1995,18 @@ fn run_pull(args: &[String], verbose: u8, global_args: &[String]) -> Result<()> 
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw_output = format!("{}\n{}", stdout, stderr);
+    let raw_output = crate::utils::make_raw(&stdout, &stderr);
 
     if output.status.success() {
+        if output.stdout.is_empty() && output.stderr.is_empty() {
+            timer.track(
+                &format!("git pull {}", args.join(" ")),
+                &format!("rtk git pull {}", args.join(" ")),
+                "",
+                "",
+            );
+            return Ok(());
+        }
         let compact =
             if stdout.contains("Already up to date") || stdout.contains("Already up-to-date") {
                 "ok (up-to-date)".to_string()
@@ -2041,7 +2095,11 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
         let combined = format!("{}{}", stdout, stderr);
 
         let msg = if output.status.success() {
-            "ok ✓"
+            if output.stdout.is_empty() && output.stderr.is_empty() {
+                ""
+            } else {
+                crate::guard::never_worse(&combined, "ok ✓")
+            }
         } else {
             &combined
         };
@@ -2054,7 +2112,9 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
         );
 
         if output.status.success() {
-            println!("ok ✓");
+            if !msg.is_empty() {
+                println!("{}", msg);
+            }
         } else {
             exit_with_git_failure("git branch", &stdout, &stderr, output.status);
         }
@@ -2063,9 +2123,7 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
 
     // 0.11.0 (upstream PR #3830): only a bare `git branch` / `git branch -a` is
     // compacted. `--format`, `--show-current`, `--merged`, `-vv`, `-r`, patterns and
-    // the like ask for a shape of their own; the injected `-a` and the re-rendering
-    // changed that answer (an extra blank line on `--format`, remote branches added
-    // to `--merged`). Those get git's bytes.
+    // the like ask for a shape of their own; those get git's bytes.
     if args.iter().any(|a| a != "-a" && a != "--all") {
         let output = git_cmd(global_args)
             .arg("branch")
@@ -2088,8 +2146,8 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
         return Ok(());
     }
 
-    // List mode: show compact branch list
-    cmd.arg("-a").arg("--no-color");
+    // Обычный `git branch` выводит только локальные ветки; `-a`/`--all` передаётся только если его указал пользователь.
+    cmd.arg("--no-color");
     for arg in args {
         cmd.arg(arg);
     }
@@ -2100,7 +2158,9 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
 
     let filtered = filter_branch_output(&stdout);
     let filtered = crate::guard::never_worse(&raw, &filtered).to_string();
-    println!("{}", filtered);
+    if !filtered.is_empty() {
+        println!("{}", filtered);
+    }
 
     timer.track(
         &format!("git branch {}", args.join(" ")),
@@ -2194,6 +2254,13 @@ fn run_fetch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()>
         exit_with_git_failure("git fetch", &stdout, &stderr, output.status);
     }
 
+    // Инвариант пустого успеха (US-004): `git fetch -q` (или fetch без новых ref и без вывода)
+    // с 0 байт stdout+stderr возвращает 0 байт.
+    if output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track("git fetch", "rtk git fetch", "", "");
+        return Ok(());
+    }
+
     // Count new refs from stderr (git fetch outputs to stderr)
     let new_refs: usize = stderr
         .lines()
@@ -2206,8 +2273,11 @@ fn run_fetch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()>
         "ok fetched".to_string()
     };
 
-    println!("{}", msg);
-    timer.track("git fetch", "rtk git fetch", &raw, &msg);
+    let shown = crate::guard::never_worse(&raw, &msg);
+    if !shown.is_empty() {
+        println!("{}", shown);
+    }
+    timer.track("git fetch", "rtk git fetch", &raw, shown);
 
     Ok(())
 }
@@ -2469,7 +2539,11 @@ fn run_worktree(args: &[String], verbose: u8, global_args: &[String]) -> Result<
         let combined = format!("{}{}", stdout, stderr);
 
         let msg = if output.status.success() {
-            "ok ✓"
+            if output.stdout.is_empty() && output.stderr.is_empty() {
+                ""
+            } else {
+                crate::guard::never_worse(&combined, "ok ✓")
+            }
         } else {
             &combined
         };
@@ -2482,7 +2556,9 @@ fn run_worktree(args: &[String], verbose: u8, global_args: &[String]) -> Result<
         );
 
         if output.status.success() {
-            println!("ok ✓");
+            if !msg.is_empty() {
+                println!("{}", msg);
+            }
         } else {
             exit_with_git_failure(
                 &format!("git worktree {}", args.join(" ")),
@@ -3295,13 +3371,24 @@ no changes added to commit (use "git add" and/or "git commit -a")
         assert!(result.contains("* main"));
     }
 
-    // fix #248: is_blob_show_arg unit tests
+    // fix #248 / #4823: is_blob_show_arg unit tests
     #[test]
     fn test_is_blob_show_arg_rev_path() {
         assert!(is_blob_show_arg("HEAD:src/main.rs"));
         assert!(is_blob_show_arg("develop:modules/file.py"));
         assert!(is_blob_show_arg("abc123:README.md"));
         assert!(is_blob_show_arg("origin/main:Cargo.toml"));
+        assert!(is_blob_show_arg("abc123^{blob}"));
+        assert!(looks_like_hex_object_id("abc1234"));
+        assert!(!looks_like_hex_object_id("HEAD"));
+    }
+
+    #[test]
+    fn test_filter_status_with_args_does_not_break_on_matching_filename() {
+        let output = "?? nothing to commit, working tree clean.txt\n M src/real_change.rs\n";
+        let result = filter_status_with_args(output);
+        assert!(result.contains("nothing to commit, working tree clean.txt"), "{result}");
+        assert!(result.contains("src/real_change.rs"), "{result}");
     }
 
     #[test]

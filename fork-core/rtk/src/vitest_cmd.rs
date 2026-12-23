@@ -246,74 +246,181 @@ pub fn run(cmd: VitestCommand, args: &[String], verbose: u8) -> Result<()> {
     }
 }
 
+/// RAII-страж для удаления временного JSON-отчёта vitest даже при раннем выходе или ошибке.
+struct TempReportGuard(std::path::PathBuf);
+
+impl Drop for TempReportGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Извлекает путь к JSON-отчёту из строки Vitest 5 `"JSON report written to <path>"`.
+fn parse_written_report_path(output: &str) -> Option<std::path::PathBuf> {
+    let cleaned = strip_ansi(output);
+    for line in cleaned.lines() {
+        if let Some(rest) = line.trim().strip_prefix("JSON report written to ") {
+            let candidate = rest.trim().trim_matches('"').trim_matches('\'');
+            if !candidate.is_empty() {
+                return Some(std::path::PathBuf::from(candidate));
+            }
+        }
+    }
+    None
+}
+
+/// Извлекает таблицу coverage из вывода vitest, чтобы не терять её при JSON-парсинге.
+fn extract_coverage_section(output: &str) -> Option<String> {
+    let cleaned = strip_ansi(output);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let start = lines.iter().position(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("Coverage report")
+            || (trimmed.contains("File") && trimmed.contains("% Stmts"))
+    })?;
+    // Захватываем строку-рамку перед заголовком, если она есть.
+    let table_start = if start > 0 && lines[start - 1].trim().starts_with("---") {
+        start - 1
+    } else {
+        start
+    };
+    let mut kept = Vec::new();
+    let mut border_count = 0usize;
+    for &line in &lines[table_start..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() && border_count >= 2 {
+            break;
+        }
+        if trimmed.starts_with("---") && trimmed.contains('|') {
+            border_count += 1;
+        }
+        kept.push(line);
+        if border_count >= 3 {
+            break;
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
+/// Собирает ошибки загрузки/импорта тестовых файлов из stderr/stdout, если JSON не покрыл сбой.
+fn extract_load_errors(stderr: &str, existing_text: &str) -> Option<String> {
+    let cleaned = strip_ansi(stderr);
+    let relevant: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !existing_text.contains(trimmed)
+        })
+        .take(30)
+        .collect();
+    let has_error_signal = relevant.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("error")
+            || lower.contains("failed to load")
+            || lower.contains("failed to resolve")
+            || lower.contains("cannot find module")
+            || lower.contains("syntaxerror")
+            || line.trim_start().starts_with("FAIL ")
+    });
+    has_error_signal.then(|| relevant.join("\n"))
+}
+
 fn run_vitest(args: &[String], verbose: u8) -> Result<()> {
     let timer = tracking::TimedExecution::start();
 
     let mut cmd = package_manager_exec("vitest");
     let effective_args = build_vitest_effective_args(args);
     cmd.args(&effective_args.args);
-    // 0.11.0 (upstream PR #4264): vitest 5 writes the JSON reporter's report to a file
-    // and prints only "JSON report written to <path>", so every parser tier failed on
-    // stdout. Send the report to a temp file (vitest 4 honours the same option) unless
-    // the caller chose an output file, and read it from there.
-    let report_path = (!effective_args.passthrough && !has_explicit_output_file(args)).then(|| {
-        std::env::temp_dir().join(format!(
+    // Vitest 5 пишет JSON-отчёт в файл: используем RAII-страж для временного файла
+    // и не создаём его на `--help`/`--version`/passthrough или при явном `--outputFile`.
+    let report_guard = (!effective_args.passthrough && !has_explicit_output_file(args)).then(|| {
+        TempReportGuard(std::env::temp_dir().join(format!(
             "rtk-vitest-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
-        ))
+        )))
     });
-    if let Some(path) = &report_path {
-        cmd.arg(format!("--outputFile.json={}", path.display()));
+    if let Some(guard) = &report_guard {
+        cmd.arg(format!("--outputFile.json={}", guard.0.display()));
     }
 
     let output = cmd.output_relayed().context("Failed to run vitest")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let report = report_path.as_ref().and_then(|path| {
-        let text = std::fs::read_to_string(path).ok();
-        let _ = std::fs::remove_file(path);
+    // Сначала читаем собственный временный отчёт (и сразу удаляем через RAII);
+    // если пользователь передал `--outputFile`, читаем путь из строки `"JSON report written to ..."`,
+    // НЕ удаляя пользовательский файл.
+    let report = if let Some(guard) = report_guard {
+        let text = std::fs::read_to_string(&guard.0).ok();
+        drop(guard);
         text.filter(|t| !t.trim().is_empty())
-    });
-    // The report counts as raw output: the guard, the recovery tee and the savings
-    // baseline all measure against everything vitest produced.
+    } else if !effective_args.passthrough {
+        parse_written_report_path(&stdout)
+            .or_else(|| parse_written_report_path(&stderr))
+            .and_then(|path| std::fs::read_to_string(&path).ok())
+            .filter(|t| !t.trim().is_empty())
+    } else {
+        None
+    };
+
     let combined = match &report {
         Some(report) => format!("{report}\n{stdout}{stderr}"),
-        None => format!("{}{}", stdout, stderr),
+        None => crate::utils::make_raw(&stdout, &stderr),
     };
+    let exit_code = output.status.code().unwrap_or(1);
+
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() && report.is_none() {
+        timer.track("vitest run", "rtk vitest run", "", "");
+        return Ok(());
+    }
+
     let parse_source = report.as_deref().unwrap_or(&stdout);
+    let mut filtered =
+        format_test_output(parse_source, &combined, effective_args.passthrough, verbose);
 
-    let filtered = format_test_output(parse_source, &combined, effective_args.passthrough, verbose);
+    // Сохраняем таблицу coverage и ошибки загрузки/импорта модулей рядом с JSON-сводкой.
+    if !effective_args.passthrough && !filtered.is_parse_failure {
+        if let Some(coverage) = extract_coverage_section(&stdout) {
+            filtered.text.push_str("\n\n");
+            filtered.text.push_str(&coverage);
+        }
+        if exit_code != 0 {
+            if let Some(load_errors) = extract_load_errors(&stderr, &filtered.text) {
+                filtered.text.push_str("\n\n");
+                filtered.text.push_str(&load_errors);
+            }
+        }
+    }
 
-    let exit_code = output.status.code().unwrap_or(1); // upstream sync: tee integration
-                                                       // A failed suite that the JSON parser could not attribute must not surface
-                                                       // as a green run just because no individual test was marked failing.
     let filtered = FormattedTestOutput {
         text: crate::guard::guard_exit(&combined, exit_code, "vitest", &filtered.text),
         ..filtered
     };
     let rendered = render_test_output(&filtered, &combined, "vitest_run", exit_code);
-    // 0.11.0: the JSON report is rtk's own injected format, not the caller's protocol.
-    // `never_worse` treated an all-JSON output as a machine protocol and returned the
-    // raw report whenever vitest printed nothing else — the filter never ran on a clean
-    // vitest 4 run. The exit verdict is enforced by guard_exit above.
-    let shown = if effective_args.passthrough {
+    let shown = if effective_args.passthrough || filtered.is_parse_failure {
         crate::guard::never_worse(&combined, &rendered)
     } else {
         crate::guard::never_worse_rendered(&combined, &rendered)
     };
-    if shown.ends_with('\n') {
-        print!("{}", shown);
-    } else {
-        println!("{}", shown);
+    if !shown.is_empty() {
+        if shown.ends_with('\n') {
+            print!("{}", shown);
+        } else {
+            println!("{}", shown);
+        }
     }
 
-    timer.track("vitest run", "rtk vitest run", &combined, shown);
+    // Честный учёт Tier-3 сбоя парсера (#3339): passthrough без приписывания экономии.
+    if filtered.is_parse_failure {
+        timer.track_passthrough("vitest run", "rtk vitest run (passthrough)");
+    } else {
+        timer.track("vitest run", "rtk vitest run", &combined, shown);
+    }
 
-    // Propagate original exit code
-    std::process::exit(exit_code) // upstream sync: use exit_code
+    std::process::exit(exit_code)
 }
 
 struct EffectiveVitestArgs {
@@ -325,9 +432,19 @@ struct EffectiveVitestArgs {
 /// the word a test-name filter. (0.11.0, upstream PR #3680)
 const VITEST_SUBCOMMANDS: &[&str] = &["related", "bench", "list", "typecheck", "init"];
 
+fn is_help_or_version_request(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-v"))
+}
+
 fn build_vitest_effective_args(args: &[String]) -> EffectiveVitestArgs {
-    if args.first().is_some_and(|a| VITEST_SUBCOMMANDS.contains(&a.as_str())) {
-        // 0.11.0 (upstream PR #3680): unfiltered — their output is not a test report.
+    if is_help_or_version_request(args)
+        || args
+            .first()
+            .is_some_and(|a| VITEST_SUBCOMMANDS.contains(&a.as_str()))
+    {
+        // Справка/версия и отдельные подкоманды идут напрямую без инъекции `run` и временных файлов.
         return EffectiveVitestArgs {
             args: args.to_vec(),
             passthrough: true,
@@ -340,11 +457,19 @@ fn build_vitest_effective_args(args: &[String]) -> EffectiveVitestArgs {
         effective.push("--reporter=json".to_string());
     }
 
-    effective.extend(
-        args.iter()
-            .filter(|arg| !should_skip_vitest_arg(arg))
-            .cloned(),
-    );
+    // Удаляем `run` только если это ведущая подкоманда (индекс 0), чтобы `vitest -t run` работал.
+    let mut past_dashdash = false;
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == "--" {
+            past_dashdash = true;
+            effective.push(arg.clone());
+            continue;
+        }
+        if !past_dashdash && should_skip_vitest_arg(idx, arg) {
+            continue;
+        }
+        effective.push(arg.clone());
+    }
 
     EffectiveVitestArgs {
         args: effective,
@@ -364,13 +489,14 @@ fn has_explicit_vitest_reporter(args: &[String]) -> bool {
         .any(|arg| arg == "--reporter" || arg.starts_with("--reporter="))
 }
 
-fn should_skip_vitest_arg(arg: &str) -> bool {
-    arg == "run" || arg.starts_with("--json") || arg.starts_with("--watch")
+fn should_skip_vitest_arg(index: usize, arg: &str) -> bool {
+    (index == 0 && arg == "run") || arg.starts_with("--json") || arg.starts_with("--watch")
 }
 
 struct FormattedTestOutput {
     text: String,
     truncated: bool,
+    is_parse_failure: bool,
 }
 
 fn format_test_output(
@@ -380,7 +506,7 @@ fn format_test_output(
     verbose: u8,
 ) -> FormattedTestOutput {
     if passthrough_requested {
-        return format_passthrough_output(combined, 500);
+        return format_passthrough_output(combined, 500, false);
     }
 
     let mode = FormatMode::from_verbosity(verbose);
@@ -392,6 +518,7 @@ fn format_test_output(
             FormattedTestOutput {
                 text: data.format(mode),
                 truncated: false,
+                is_parse_failure: false,
             }
         }
         ParseResult::Degraded(data, warnings) => {
@@ -401,19 +528,26 @@ fn format_test_output(
             FormattedTestOutput {
                 text: data.format(mode),
                 truncated: false,
+                is_parse_failure: false,
             }
         }
         ParseResult::Passthrough(_) => {
+            // Сохраняем объединённый stdout+stderr (#3339), чтобы ошибки в stderr не терялись.
             emit_passthrough_warning("vitest", "All parsing tiers failed");
-            format_passthrough_output(stdout, 500)
+            format_passthrough_output(combined, 500, true)
         }
     }
 }
 
-fn format_passthrough_output(raw: &str, max_chars: usize) -> FormattedTestOutput {
+fn format_passthrough_output(
+    raw: &str,
+    max_chars: usize,
+    is_parse_failure: bool,
+) -> FormattedTestOutput {
     FormattedTestOutput {
         text: truncate_output(raw, max_chars),
         truncated: raw.chars().count() > max_chars,
+        is_parse_failure,
     }
 }
 
@@ -609,9 +743,51 @@ Scope: all 6 workspace projects
     #[test]
     fn test_vitest_truncated_passthrough_is_marked_for_recovery() {
         let output = "verbose test output\n".repeat(80);
-        let filtered = format_passthrough_output(&output, 100);
+        let filtered = format_passthrough_output(&output, 100, false);
 
         assert!(filtered.truncated);
         assert!(filtered.text.chars().count() < output.chars().count());
+    }
+
+    #[test]
+    fn test_vitest_keeps_non_leading_run_arg_and_skips_help_version() {
+        let filter_run = build_vitest_effective_args(&args(&["-t", "run"]));
+        assert!(!filter_run.passthrough);
+        assert_eq!(
+            filter_run.args,
+            args(&["run", "--reporter=json", "-t", "run"])
+        );
+
+        for flag in ["--help", "-h", "--version", "-v"] {
+            let built = build_vitest_effective_args(&args(&[flag]));
+            assert!(built.passthrough, "{flag} must stay passthrough");
+            assert_eq!(built.args, args(&[flag]));
+        }
+    }
+
+    #[test]
+    fn test_vitest_parse_failure_preserves_combined_stderr() {
+        let filtered = format_test_output("", "Error: Failed to resolve import './missing'", false, 0);
+        assert!(filtered.is_parse_failure);
+        assert!(filtered.text.contains("Failed to resolve import"));
+    }
+
+    #[test]
+    fn test_vitest_parses_user_output_file_and_coverage_table() {
+        assert_eq!(
+            parse_written_report_path("JSON report written to /tmp/user-report.json\n"),
+            Some(std::path::PathBuf::from("/tmp/user-report.json"))
+        );
+        let stdout = "\
+ % Coverage report from v8
+----------|---------|----------|---------|---------|
+File      | % Stmts | % Branch | % Funcs | % Lines |
+----------|---------|----------|---------|---------|
+All files |   95.00 |    90.00 |  100.00 |   95.00 |
+----------|---------|----------|---------|---------|
+";
+        let coverage = extract_coverage_section(stdout).expect("coverage table");
+        assert!(coverage.contains("All files"));
+        assert!(coverage.contains("95.00"));
     }
 }

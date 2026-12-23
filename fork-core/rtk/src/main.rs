@@ -697,10 +697,12 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Cargo commands with compact output
+    /// Cargo commands with compact output (supports +toolchain, global flags, aliases, and `--`)
+    #[command(disable_help_flag = true)]
     Cargo {
-        #[command(subcommand)]
-        command: CargoCommands,
+        /// Raw cargo arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 
     /// npm run with filtered output (strip boilerplate)
@@ -1463,49 +1465,6 @@ enum PrismaMigrateCommands {
 }
 
 #[derive(Subcommand)]
-enum CargoCommands {
-    /// Build with compact output (strip Compiling lines, keep errors)
-    Build {
-        /// Additional cargo build arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Test with failures-only output
-    Test {
-        /// Additional cargo test arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Clippy with warnings grouped by lint rule
-    Clippy {
-        /// Additional cargo clippy arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Check with compact output (strip Checking lines, keep errors)
-    Check {
-        /// Additional cargo check arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Install with compact output (strip dep compilation, keep installed/errors)
-    Install {
-        /// Additional cargo install arguments
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Nextest with failures-only output
-    Nextest {
-        /// Additional cargo nextest arguments (e.g., run, list, --lib)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Passthrough: runs any unsupported cargo subcommand directly
-    #[command(external_subcommand)]
-    Other(Vec<OsString>),
-}
-
-#[derive(Subcommand)]
 enum GoCommands {
     /// Run tests with compact output (90% token reduction via JSON streaming)
     Test {
@@ -1838,9 +1797,30 @@ fn print_write_hint(args: &[String]) {
     eprintln!(); // changed
 } // changed
 
+/// Отделяет ведущие глобальные флаги `rtk` (`-v`, `--verbose`, `--ultra-compact`, `--skip-env`,
+/// `--js-runner`) перед проверкой `args[0]` в `run_fallback`.
+fn strip_leading_global_flags(args: &[String]) -> &[String] {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "--verbose" | "--ultra-compact" | "--skip-env")
+            || arg.starts_with("--js-runner=")
+            || (arg.starts_with("-v") && arg.len() >= 2 && arg[1..].bytes().all(|b| b == b'v'))
+        {
+            i += 1;
+        } else if arg == "--js-runner" {
+            i = (i + 2).min(args.len());
+        } else {
+            break;
+        }
+    }
+    &args[i..]
+}
+
 /// fix #200: execute raw command when Clap parse fails (graceful fallback).
 fn run_fallback(parse_error: clap::Error) -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = strip_leading_global_flags(&raw_args);
 
     if args.is_empty() {
         parse_error.exit();
@@ -1851,7 +1831,7 @@ fn run_fallback(parse_error: clap::Error) -> Result<()> {
     if RTK_META_COMMANDS.contains(&args[0].as_str()) {
         if args[0] == "write" {
             // changed
-            print_write_hint(&args); // changed
+            print_write_hint(args); // changed
         } // changed
         parse_error.exit();
     }
@@ -1912,6 +1892,12 @@ fn run_fallback(parse_error: clap::Error) -> Result<()> {
                     stdout_raw.to_string()
                 };
                 let success = output.status.success();
+                // Инвариант пустого успеха (US-004): если команда завершилась с exit 0 и 0 байт вывода,
+                // не добавляем `on_empty` или перевод строки.
+                if success && output.stdout.is_empty() && output.stderr.is_empty() {
+                    timer.track(&raw_command, &format!("rtk:toml {}", raw_command), "", "");
+                    return Ok(());
+                }
                 let (filtered, loss) = toml_filter::apply_filter_with_info(filter, &combined_raw);
                 let lossy = !matches!(loss, toml_filter::Lossiness::None);
                 let hint = if !success {
@@ -1940,7 +1926,9 @@ fn run_fallback(parse_error: clap::Error) -> Result<()> {
                 } else {
                     guard::never_worse(&combined_raw, &candidate)
                 };
-                println!("{}", shown);
+                if !shown.is_empty() {
+                    println!("{}", shown);
+                }
 
                 timer.track(
                     &raw_command,
@@ -3113,29 +3101,9 @@ fn main() -> Result<()> {
             playwright_cmd::run(&args, cli.verbose)?;
         }
 
-        Commands::Cargo { command } => match command {
-            CargoCommands::Build { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Build, &args, cli.verbose)?;
-            }
-            CargoCommands::Test { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Test, &args, cli.verbose)?;
-            }
-            CargoCommands::Clippy { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Clippy, &args, cli.verbose)?;
-            }
-            CargoCommands::Check { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Check, &args, cli.verbose)?;
-            }
-            CargoCommands::Install { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Install, &args, cli.verbose)?;
-            }
-            CargoCommands::Nextest { args } => {
-                cargo_cmd::run(cargo_cmd::CargoCommand::Nextest, &args, cli.verbose)?;
-            }
-            CargoCommands::Other(args) => {
-                cargo_cmd::run_passthrough(&args, cli.verbose)?;
-            }
-        },
+        Commands::Cargo { args } => {
+            cargo_cmd::run_cli(&args, cli.verbose)?;
+        }
 
         Commands::Npm { args } => {
             npm_cmd::run(&args, cli.verbose, cli.skip_env)?;
@@ -4056,5 +4024,39 @@ mod rgai_arg_tests {
         let cli = Cli::try_parse_from(help_handoff(os(&["rtk", "git", "log", "--help"])))
             .expect("parses");
         assert!(matches!(cli.command, Commands::Proxy { .. }));
+    }
+
+    #[test]
+    fn strip_leading_global_flags_skips_rtk_flags_in_fallback() {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let args = owned(&["-vv", "--ultra-compact", "--js-runner", "bunx", "make", "all"]);
+        assert_eq!(strip_leading_global_flags(&args), &owned(&["make", "all"])[..]);
+
+        let args2 = owned(&["--verbose", "--skip-env", "write", "patch"]);
+        assert_eq!(strip_leading_global_flags(&args2), &owned(&["write", "patch"])[..]);
+    }
+
+    #[test]
+    fn cargo_cli_accepts_toolchain_global_flags_and_aliases() {
+        let cli = Cli::try_parse_from([
+            "rtk",
+            "cargo",
+            "+nightly",
+            "-Z",
+            "unstable-options",
+            "--manifest-path",
+            "Cargo.toml",
+            "t",
+            "--",
+            "--nocapture",
+        ])
+        .expect("cargo cli with +toolchain and alias must parse");
+        match cli.command {
+            Commands::Cargo { args } => {
+                assert_eq!(args[0], "+nightly");
+                assert!(args.contains(&"t".to_string()));
+            }
+            _ => panic!("expected Commands::Cargo"),
+        }
     }
 }

@@ -29,11 +29,145 @@ const MAX_WRAPPER_DEPTH: usize = 3;
 const MATCH_ONLY_KEYWORDS: &[&str] = &["sudo", "xargs"];
 
 lazy_static! {
-    // 1.1.0 (US-001): one leading `NAME=value` word (quoted values included).
+    // Ведущее присваивание `NAME=value` (включая значения в кавычках и экранированные пробелы).
     static ref ASSIGNMENT_WORD: Regex = Regex::new(
-        r#"^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s'"])*(?:\s+|$)"#
+        r#"^[A-Za-z_][A-Za-z0-9_]*=(?:"(?:[^"\\]|\\.)*"|'[^']*'|\\.|[^\s'"\\])*(?:\s+|$)"#
     )
     .expect("assignment regex");
+    // Склейка переносов строк аналогично `registry::collapse_line_continuations`.
+    static ref SPACE_CONTINUATION_RE: Regex =
+        Regex::new(r"(?m)[ \t\x0B\x0C]*\\\r?\n[ \t\x0B\x0C]*").expect("continuation regex");
+}
+
+/// Удаляет shell-переносы строк `\<NL>` / `\<CRLF>` вне одинарных кавычек,
+/// повторяя поведение bash перед лексическим разбором.
+fn bash_join_continuations(cmd: &str) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len());
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            // Обычное экранирование: копируем оба байта, чтобы не сбить состояние кавычек.
+            if let Some(&next) = bytes.get(i + 1) {
+                out.push('\\');
+                let ch_start = i + 1;
+                let ch_len = cmd[ch_start..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+                let _ = next;
+                out.push_str(&cmd[ch_start..ch_start + ch_len]);
+                i = ch_start + ch_len;
+                continue;
+            }
+        }
+        let ch_len = cmd[i..].chars().next().map_or(1, char::len_utf8);
+        let slice = &cmd[i..i + ch_len];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        }
+        out.push_str(slice);
+        i += ch_len;
+    }
+    out
+}
+
+/// Возвращает дополнительные склеенные варианты команды (bash-удаление `\<NL>`
+/// и пробельную склейку как в `registry.rs`) для проверки deny/ask.
+fn continuation_variants(cmd: &str) -> Vec<String> {
+    if !cmd.contains("\\\n") && !cmd.contains("\\\r\n") {
+        return Vec::new();
+    }
+    let mut variants = Vec::with_capacity(2);
+    let joined = bash_join_continuations(cmd);
+    if joined != cmd {
+        variants.push(joined);
+    }
+    let spaced = SPACE_CONTINUATION_RE.replace_all(cmd, " ").into_owned();
+    if spaced != cmd && !variants.iter().any(|existing| existing == &spaced) {
+        variants.push(spaced);
+    }
+    variants
+}
+
+/// Проверяет один вариант команды на deny/ask и вложенные `sh -c` обёртки.
+fn evaluate_deny_ask_variant(
+    cmd: &str,
+    deny_rules: &[String],
+    ask_rules: &[String],
+    prefixes: &[String],
+) -> (bool, bool, bool) {
+    let reads_past_prefixes = !deny_rules.is_empty() || !ask_rules.is_empty();
+    let segments = split_compound_command(cmd);
+    let readings: Vec<(&str, Readings<'_>)> = segments
+        .iter()
+        .map(|segment| {
+            let segment = segment.trim();
+            let peeled = if reads_past_prefixes {
+                matching_readings(strip_grammar_residue(segment), prefixes)
+            } else {
+                Readings::as_written(segment)
+            };
+            (segment, peeled)
+        })
+        .collect();
+    let matches_any = |segment: &str, peeled: &Readings<'_>, pattern: &str| {
+        command_matches_pattern(segment, pattern)
+            || peeled
+                .readings
+                .iter()
+                .any(|reading| command_matches_pattern(reading, pattern))
+    };
+
+    for (segment, peeled) in &readings {
+        if deny_rules
+            .iter()
+            .any(|pattern| matches_any(segment, peeled, pattern))
+        {
+            return (true, false, false);
+        }
+    }
+
+    let mut wrapper_seen = false;
+    let mut any_ask = false;
+    for (_, peeled) in &readings {
+        match wrapper_verdict(peeled, deny_rules, ask_rules, prefixes, 0) {
+            WrapperVerdict::Deny => return (true, false, true),
+            WrapperVerdict::Ask => {
+                wrapper_seen = true;
+                any_ask = true;
+            }
+            WrapperVerdict::Wrapped => wrapper_seen = true,
+            WrapperVerdict::None => {}
+        }
+    }
+
+    for (segment, peeled) in &readings {
+        if segment.is_empty() {
+            continue;
+        }
+        if !any_ask {
+            any_ask = (reads_past_prefixes && !peeled.complete)
+                || ask_rules
+                    .iter()
+                    .any(|pattern| matches_any(segment, peeled, pattern));
+        }
+    }
+
+    (false, any_ask, wrapper_seen)
 }
 
 /// Check `cmd` against Claude Code Bash deny/ask/allow rules.
@@ -79,64 +213,35 @@ pub(crate) fn check_command_with_prefixes(
     transparent_prefixes: &[String],
 ) -> PermissionVerdict {
     let prefixes = gate_prefixes(transparent_prefixes);
-    let reads_past_prefixes = !deny_rules.is_empty() || !ask_rules.is_empty();
     let segments = split_compound_command(cmd);
 
-    let readings: Vec<(&str, Readings<'_>)> = segments
-        .iter()
-        .map(|segment| {
-            let segment = segment.trim();
-            let peeled = if reads_past_prefixes {
-                matching_readings(strip_grammar_residue(segment), &prefixes)
-            } else {
-                Readings::as_written(segment)
-            };
-            (segment, peeled)
-        })
-        .collect();
-    let matches_any = |segment: &str, peeled: &Readings<'_>, pattern: &str| {
-        command_matches_pattern(segment, pattern)
-            || peeled
-                .readings
-                .iter()
-                .any(|reading| command_matches_pattern(reading, pattern))
-    };
+    // Проверяем deny/ask на исходной команде И на всех вариантах со склеенными переносами `\<NL>`,
+    // чтобы конструкции вроде `D=1 \<NL>a1=x git push` не обходили правила.
+    let (denied_raw, mut any_ask, mut wrapper_seen) =
+        evaluate_deny_ask_variant(cmd, deny_rules, ask_rules, &prefixes);
+    if denied_raw {
+        return PermissionVerdict::Deny;
+    }
 
-    for (segment, peeled) in &readings {
-        if deny_rules
-            .iter()
-            .any(|pattern| matches_any(segment, peeled, pattern))
-        {
+    for variant in continuation_variants(cmd) {
+        let (denied_variant, ask_variant, wrapper_variant) =
+            evaluate_deny_ask_variant(&variant, deny_rules, ask_rules, &prefixes);
+        if denied_variant {
             return PermissionVerdict::Deny;
         }
+        any_ask |= ask_variant;
+        wrapper_seen |= wrapper_variant;
     }
 
-    // 1.1.0 (US-002): a quoted `sh -c` script is a second parsing boundary the host never sees.
-    let mut wrapper_seen = false;
-    for (_, peeled) in &readings {
-        match wrapper_verdict(peeled, deny_rules, ask_rules, &prefixes, 0) {
-            WrapperVerdict::Deny => return PermissionVerdict::Deny,
-            WrapperVerdict::Wrapped => wrapper_seen = true,
-            WrapperVerdict::None => {}
-        }
-    }
-
-    let mut any_ask = false;
     let mut all_segments_allowed = true;
     let mut saw_segment = false;
 
-    for (segment, peeled) in &readings {
+    for segment in &segments {
+        let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
         saw_segment = true;
-
-        if !any_ask {
-            any_ask = (reads_past_prefixes && !peeled.complete)
-                || ask_rules
-                    .iter()
-                    .any(|pattern| matches_any(segment, peeled, pattern));
-        }
 
         if all_segments_allowed
             && !allow_rules
@@ -173,6 +278,7 @@ pub(crate) fn check_command_with_prefixes(
 enum WrapperVerdict {
     None,
     Wrapped,
+    Ask,
     Deny,
 }
 
@@ -184,6 +290,7 @@ fn wrapper_verdict(
     depth: usize,
 ) -> WrapperVerdict {
     let mut wrapped = false;
+    let mut asked = false;
     for reading in &peeled.readings {
         let script = match lexer::parse_shell_command_wrapper(reading) {
             ShellWrapperParse::NotWrapper => continue,
@@ -195,36 +302,46 @@ fn wrapper_verdict(
         };
         wrapped = true;
         if depth >= MAX_WRAPPER_DEPTH {
-            // Too deep to read: the command behind it is unknown, and a deny rule exists.
+            // Слишком глубокая вложенность: неизвестная команда при наличии deny/ask.
             if !deny_rules.is_empty() {
                 return WrapperVerdict::Deny;
             }
+            if !ask_rules.is_empty() {
+                asked = true;
+            }
             continue;
         }
-        let script = script.replace("\\\n", "");
-        for inner in split_compound_command(&script) {
-            let inner = inner.trim();
-            let inner_peeled = matching_readings(strip_grammar_residue(inner), prefixes);
-            let denied = deny_rules.iter().any(|pattern| {
-                command_matches_pattern(inner, pattern)
-                    || inner_peeled
-                        .readings
-                        .iter()
-                        .any(|reading| command_matches_pattern(reading, pattern))
-            });
-            if denied {
-                return WrapperVerdict::Deny;
-            }
-            if let WrapperVerdict::Deny =
-                wrapper_verdict(&inner_peeled, deny_rules, ask_rules, prefixes, depth + 1)
-            {
-                return WrapperVerdict::Deny;
+        // Проверяем сам скрипт и его склеенные варианты переноса строк `\<NL>`.
+        let mut scripts = vec![script.clone()];
+        scripts.extend(continuation_variants(&script));
+        for candidate in &scripts {
+            for inner in split_compound_command(candidate) {
+                let inner = inner.trim();
+                let inner_peeled = matching_readings(strip_grammar_residue(inner), prefixes);
+                let matches_rule = |pattern: &String| {
+                    command_matches_pattern(inner, pattern)
+                        || inner_peeled
+                            .readings
+                            .iter()
+                            .any(|reading| command_matches_pattern(reading, pattern))
+                };
+                if deny_rules.iter().any(matches_rule) {
+                    return WrapperVerdict::Deny;
+                }
+                if ask_rules.iter().any(matches_rule) {
+                    asked = true;
+                }
+                match wrapper_verdict(&inner_peeled, deny_rules, ask_rules, prefixes, depth + 1) {
+                    WrapperVerdict::Deny => return WrapperVerdict::Deny,
+                    WrapperVerdict::Ask => asked = true,
+                    WrapperVerdict::Wrapped | WrapperVerdict::None => {}
+                }
             }
         }
     }
-    // An ask rule inside the script is covered by `Wrapped`: a wrapper is never auto-allowed.
-    let _ = ask_rules;
-    if wrapped {
+    if asked {
+        WrapperVerdict::Ask
+    } else if wrapped {
         WrapperVerdict::Wrapped
     } else {
         WrapperVerdict::None
@@ -484,8 +601,9 @@ pub(crate) fn extract_bash_pattern(rule: &str) -> &str {
 }
 
 pub(crate) fn command_matches_pattern(cmd: &str, pattern: &str) -> bool {
-    // 1.1.0 (US-001): bash elides `\<newline>`; a stray `\` must not hide the command from a rule
+    // Склеиваем переносы `\<LF>` и `\<CRLF>`, как это делает bash.
     let cmd_norm = cmd
+        .replace("\\\r\n", "")
         .replace("\\\n", "")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -859,10 +977,39 @@ mod tests {
     #[test]
     fn a_line_continuation_does_not_hide_the_command() {
         let deny = rules(&["git push:*"]);
-        assert_eq!(
-            check_command_with_rules("git \\\npush", &deny, &[], &[]),
-            PermissionVerdict::Deny
-        );
+        let ask = rules(&["git push:*"]);
+        let allow = rules(&["git:*", "sh:*", "bash:*"]);
+
+        // Проверяем обходы через переносы строк, присваивания и вложенный `sh -c`.
+        for cmd in [
+            "git \\\npush",
+            "g\\\nit push",
+            "D=1 \\\na1=x git push",
+            "D=1\\\na1=x git push",
+            "D=1 \\\r\na1=x git push",
+            "D=1 \\\n  a1=x \\\n  git push origin main",
+            "D=1\\\ngit push",
+            "sh -c 'D=1 \\\ngit push'",
+            "sh -c 'D=1 \\\na1=x git push'",
+            "sh -c 'D=1 \\\r\na1=x git push'",
+            "bash -c \"sh -c 'D=1 \\\ngit push'\"",
+        ] {
+            assert_eq!(
+                check_command_with_rules(cmd, &deny, &[], &allow),
+                PermissionVerdict::Deny,
+                "deny bypass on: {cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &ask, &[]),
+                PermissionVerdict::Ask,
+                "ask bypass on: {cmd:?}"
+            );
+            assert_eq!(
+                check_command_with_rules(cmd, &[], &ask, &allow),
+                PermissionVerdict::Ask,
+                "ask bypass with allow on: {cmd:?}"
+            );
+        }
     }
 
     #[test]

@@ -69,11 +69,13 @@ pub fn run(args: &[String], verbose: u8, skip_env: bool) -> Result<()> {
 /// emitted as each line arrives instead of after the child exits.
 #[derive(Default)]
 struct NpmStreamFilter {
+    saw_any_line: bool,
     emitted: bool,
 }
 
 impl crate::stream::StreamFilter for NpmStreamFilter {
     fn feed_line(&mut self, line: &str) -> Option<String> {
+        self.saw_any_line = true;
         if !keep_npm_line(line) {
             return None;
         }
@@ -82,9 +84,9 @@ impl crate::stream::StreamFilter for NpmStreamFilter {
     }
 
     fn flush(&mut self) -> String {
-        // Preserve the existing contract: a run whose every line was filtered
-        // still reports success rather than printing nothing.
-        if self.emitted {
+        // Инвариант пустого успеха (US-004): если не пришло ни одной строки, отдаём 0 байт;
+        // если отфильтровали только boilerplate — оставляем краткое `ok ✓`.
+        if self.emitted || !self.saw_any_line {
             String::new()
         } else {
             "ok ✓\n".to_string()
@@ -116,6 +118,9 @@ fn run_builtin(args: &[String], verbose: u8) -> Result<()> {
 
 #[cfg(test)]
 fn filter_npm_output(output: &str) -> String {
+    if output.is_empty() {
+        return String::new();
+    }
     let result: Vec<&str> = output.lines().filter(|line| keep_npm_line(line)).collect();
 
     if result.is_empty() {

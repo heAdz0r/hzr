@@ -84,6 +84,9 @@ struct TomlFilterFile {
 struct TomlFilterDef {
     description: Option<String>,
     match_command: String,
+    /// Регулярное выражение для исключения команд (например diff-флагов у `jj log`).
+    #[serde(default)]
+    exclude_command: Option<String>,
     #[serde(default)]
     strip_ansi: bool,
     /// Regex substitutions, applied line-by-line before match_output (stage 2).
@@ -146,6 +149,7 @@ pub struct CompiledFilter {
     #[allow(dead_code)]
     pub description: Option<String>,
     match_regex: Regex,
+    exclude_regex: Option<Regex>,
     strip_ansi: bool,
     replace: Vec<CompiledReplaceRule>,
     match_output: Vec<CompiledMatchOutputRule>,
@@ -395,6 +399,13 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
     }
     let match_regex = Regex::new(&def.match_command)
         .map_err(|e| format!("invalid match_command regex: {}", e))?;
+    let exclude_regex = def
+        .exclude_command
+        .as_deref()
+        .map(|pat| {
+            Regex::new(pat).map_err(|e| format!("invalid exclude_command regex '{}': {}", pat, e))
+        })
+        .transpose()?;
 
     // Shadow warning: if match_command matches a Rust-handled command, this filter
     // will never activate (Clap routes before run_fallback). Warn the author.
@@ -462,6 +473,7 @@ fn compile_filter(name: String, def: TomlFilterDef) -> Result<CompiledFilter, St
         name,
         description: def.description,
         match_regex,
+        exclude_regex,
         strip_ansi: def.strip_ansi,
         replace,
         match_output,
@@ -494,7 +506,13 @@ pub fn find_filter_in<'a>(
     command: &str,
     filters: &'a [CompiledFilter],
 ) -> Option<&'a CompiledFilter> {
-    filters.iter().find(|f| f.match_regex.is_match(command))
+    filters.iter().find(|f| {
+        f.match_regex.is_match(command)
+            && !f
+                .exclude_regex
+                .as_ref()
+                .is_some_and(|exclude| exclude.is_match(command))
+    })
 }
 
 /// Apply a compiled filter pipeline to raw stdout. Pure String -> String.
@@ -837,6 +855,36 @@ mod tests {
         for bad in ["liquibase", "^pnpm|npm", "(?i)ssh", "^a|(b)"] {
             assert!(!is_fully_anchored(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn jj_filter_matches_log_only_and_excludes_diff_flags() {
+        assert!(find_matching_filter("jj log").is_some());
+        assert!(find_matching_filter("jj log -n 10").is_some());
+        assert!(find_matching_filter("jj status").is_none());
+        assert!(find_matching_filter("jj diff").is_none());
+        for excluded in [
+            "jj log -p",
+            "jj log --patch",
+            "jj log --stat",
+            "jj log --git",
+            "jj log --summary",
+        ] {
+            assert!(
+                find_matching_filter(excluded).is_none(),
+                "expected jj exclude_command to skip: {excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn make_filter_uses_tail_lines_to_keep_trailing_errors() {
+        let filter = find_matching_filter("make all").expect("make filter");
+        let mut lines: Vec<String> = (1..=60).map(|i| format!("cc -c file{i}.c")).collect();
+        lines.push("src/main.c:42:1: error: undeclared identifier".to_string());
+        let out = apply_filter(filter, &lines.join("\n"));
+        assert!(out.contains("error: undeclared identifier"), "{out}");
+        assert!(out.contains("lines omitted"), "{out}");
     }
 
     // Helper: build a CompiledFilter from inline TOML for tests.

@@ -66,22 +66,29 @@ fn run_tsc_like(
     let output = cmd.output_relayed().with_context(|| error_context.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = format!("{}\n{}", stdout, stderr);
-
-    let filtered = filter_tsc_output(&raw);
+    let raw = crate::utils::make_raw(&stdout, &stderr);
 
     let exit_code = output.status.code().unwrap_or(1); // upstream sync: tee integration
-                                                       // tsc reports position-less global errors (bad tsconfig, missing lib) that
-                                                       // the per-file grouping cannot see; exit code is the only signal left.
-    let filtered = crate::guard::guard_exit(&raw, exit_code, "tsc", &filtered);
-    if let Some(hint) = crate::tee::tee_and_hint(&raw, "tsc", exit_code) {
-        // upstream sync: tee
-        println!("{}\n{}", filtered, hint);
-    } else {
-        println!("{}", filtered);
+
+    // Инвариант пустого успеха (US-004): `tsc --noEmit` без ошибок и без вывода возвращает 0 байт.
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(track_input_cmd, track_rtk_cmd, "", "");
+        std::process::exit(0);
     }
 
-    timer.track(track_input_cmd, track_rtk_cmd, &raw, &filtered);
+    let filtered = filter_tsc_output(&raw);
+    // tsc reports position-less global errors (bad tsconfig, missing lib) that
+    // the per-file grouping cannot see; exit code is the only signal left.
+    let filtered = crate::guard::guard_exit(&raw, exit_code, "tsc", &filtered);
+    let shown = crate::guard::never_worse(&raw, &filtered);
+    if let Some(hint) = crate::tee::tee_and_hint(&raw, "tsc", exit_code) {
+        // upstream sync: tee
+        println!("{}\n{}", shown, hint);
+    } else if !shown.is_empty() {
+        println!("{}", shown);
+    }
+
+    timer.track(track_input_cmd, track_rtk_cmd, &raw, shown);
 
     // Preserve tsc exit code for CI/CD compatibility
     std::process::exit(exit_code); // upstream sync: use exit_code

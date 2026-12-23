@@ -291,40 +291,68 @@ pub fn run(args: &[String], verbose: u8) -> Result<()> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let raw = format!("{}\n{}", stdout, stderr);
+    let raw = crate::utils::make_raw(&stdout, &stderr);
+
+    if output.status.success() && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("playwright {}", args.join(" ")),
+            &format!("rtk playwright {}", args.join(" ")),
+            "",
+            "",
+        );
+        return Ok(());
+    }
 
     // Parse output using PlaywrightParser
     let parse_result = PlaywrightParser::parse(&stdout);
     let mode = FormatMode::from_verbosity(verbose);
 
-    let filtered = match parse_result {
+    match parse_result {
         ParseResult::Full(data) => {
             if verbose > 0 {
                 eprintln!("playwright test (Tier 1: Full JSON parse)");
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let shown = crate::guard::never_worse_rendered(&raw, &filtered);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track(
+                &format!("playwright {}", args.join(" ")),
+                &format!("rtk playwright {}", args.join(" ")),
+                &raw,
+                shown,
+            );
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
                 emit_degradation_warning("playwright", &warnings.join(", "));
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let shown = crate::guard::never_worse_rendered(&raw, &filtered);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track(
+                &format!("playwright {}", args.join(" ")),
+                &format!("rtk playwright {}", args.join(" ")),
+                &raw,
+                shown,
+            );
         }
-        ParseResult::Passthrough(raw) => {
+        ParseResult::Passthrough(_) => {
+            // Честный учёт Tier-3 сбоя парсера (#3339): сохраняем объединённый stdout+stderr и 0 экономии.
             emit_passthrough_warning("playwright", "All parsing tiers failed");
-            raw
+            let fallback = truncate_output(&raw, 500);
+            if !fallback.is_empty() {
+                println!("{}", fallback);
+            }
+            timer.track_passthrough(
+                &format!("playwright {}", args.join(" ")),
+                &format!("rtk playwright {} (passthrough)", args.join(" ")),
+            );
         }
-    };
-
-    let shown = crate::guard::never_worse_rendered(&raw, &filtered); // 0.11.0: rtk injected the JSON format; not the caller's protocol
-    println!("{}", shown);
-
-    timer.track(
-        &format!("playwright {}", args.join(" ")),
-        &format!("rtk playwright {}", args.join(" ")),
-        &raw,
-        shown,
-    );
+    }
 
     // Preserve exit code for CI/CD
     if !output.status.success() {

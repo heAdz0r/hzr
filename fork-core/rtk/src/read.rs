@@ -754,10 +754,25 @@ fn run_file(
         delivered.push('\n');
     }
     print!("{delivered}");
-    // Numbered reads must compare against the same presentation requested by the caller.
-    // 0.11.2: the baseline is what the equivalent raw command prints — a `tail -n N` prints N
-    // lines, so crediting the whole file as avoided claimed 99% on every filtered tail read.
-    let baseline = if line_numbers {
+    // Базовая линия сравнивается с эквивалентной исходной командой:
+    // для `cat` с авто-ограничением (`default_output_budget` на файле >24 КБ) исходная команда
+    // вывела бы весь файл (ограниченный потолком хоста), а не только первые 400 строк.
+    let baseline = if default_output_budget && max_lines.is_some() && from.is_none() && to.is_none() {
+        let cap = crate::tracking::host_output_ceiling_chars()
+            .map_or(256 * 1024, |chars| chars.saturating_mul(4))
+            .max(delivered.len());
+        read_baseline_prefix(file, cap)
+            .map(|bytes| {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                if line_numbers {
+                    read_render::format_with_line_numbers_from(&text, 1)
+                } else {
+                    text
+                }
+            })
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(bounded_content.as_ref()))
+    } else if line_numbers {
         std::borrow::Cow::Owned(read_render::format_with_line_numbers_from(
             &bounded_content,
             from.unwrap_or(1),
@@ -773,6 +788,15 @@ fn run_file(
         attribution,
     );
     Ok(())
+}
+
+/// Читает префикс файла не больше `max_bytes` для честного расчёта baseline без OOM на огромных логах.
+fn read_baseline_prefix(file: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let handle = std::fs::File::open(file)?;
+    let mut buf = Vec::new();
+    handle.take(max_bytes as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 pub fn run_batch(

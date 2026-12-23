@@ -91,17 +91,19 @@ fn build_command() -> Option<Command> {
         return Some(Command::new(binary));
     }
 
-    // Fallback: try npx
+    // Запасной путь через npx: `--no` и `Stdio::null()` исключают интерактивный запрос установки и зависание.
     let npx_check = Command::new("npx")
+        .arg("--no")
         .arg("ccusage")
         .arg("--help")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
 
     if npx_check.map(|s| s.success()).unwrap_or(false) {
         let mut cmd = Command::new("npx");
-        cmd.arg("ccusage");
+        cmd.arg("--no").arg("ccusage");
         return Some(cmd);
     }
 

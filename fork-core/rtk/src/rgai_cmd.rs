@@ -308,7 +308,8 @@ pub fn run(query: &str, options: RgaiOptions<'_>) -> Result<()> {
     let mut rendered = String::new();
     if outcome.hits.is_empty() {
         if json_output {
-            rendered = serde_json::to_string_pretty(&json!({
+            // Компактный JSON без лишних отступов (US-004).
+            rendered = serde_json::to_string(&json!({
                 "query": query,
                 "path": path,
                 "total_hits": 0,
@@ -319,9 +320,8 @@ pub fn run(query: &str, options: RgaiOptions<'_>) -> Result<()> {
                 "hits": []
             }))?;
             rendered.push('\n');
-        } else {
-            rendered.push_str(&format!("🧠 0 for '{}'\n", query));
         }
+        // При 0 совпадениях в текстовом режиме возвращаем 0 байт (как raw_output), без раздувания.
         print!("{}", rendered);
         timer.track_attributed(
             "search <query and path omitted>",
@@ -363,7 +363,8 @@ pub fn run(query: &str, options: RgaiOptions<'_>) -> Result<()> {
             })
             .collect();
 
-        rendered = serde_json::to_string_pretty(&json!({
+        // Компактный JSON без форматирования отступами (US-004).
+        rendered = serde_json::to_string(&json!({
             "query": query,
             "path": path,
             "total_hits": outcome.hits.len(),
@@ -407,12 +408,25 @@ pub fn run(query: &str, options: RgaiOptions<'_>) -> Result<()> {
         ));
     }
 
-    print!("{}", rendered);
+    // Инвариант never_worse (US-004): на малых выборках форматированный заголовок `🧠/📄`
+    // бывает больше сырого `path:line:text`. В этом случае выдаём компактный `path:line:text`.
+    let plain = build_plain_hits(&outcome.hits, effective_max);
+    let delivered = if crate::guard::estimate_body_tokens(&rendered)
+        > crate::guard::estimate_body_tokens(&outcome.raw_output)
+        && crate::guard::estimate_body_tokens(&plain)
+            <= crate::guard::estimate_body_tokens(&rendered)
+    {
+        plain
+    } else {
+        rendered
+    };
+
+    print!("{}", delivered);
     timer.track_attributed(
         "search <query and path omitted>",
         tracking_label,
         &outcome.raw_output,
-        &rendered,
+        &delivered,
         attribution,
     );
 
@@ -1342,8 +1356,13 @@ fn build_snippet(lines: &[&str], candidate: &LineCandidate, context_lines: usize
 }
 
 fn build_raw_output(hits: &[SearchHit]) -> String {
+    build_plain_hits(hits, 60)
+}
+
+/// Компактный плоский вывод `path:line:text` для заданного лимита файлов (US-004).
+fn build_plain_hits(hits: &[SearchHit], limit: usize) -> String {
     let mut raw = String::new();
-    for hit in hits.iter().take(60) {
+    for hit in hits.iter().take(limit) {
         for snippet in &hit.snippets {
             for (line_no, line) in &snippet.lines {
                 raw.push_str(&format!("{}:{}:{}\n", hit.path, line_no, line));

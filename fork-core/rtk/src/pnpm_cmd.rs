@@ -300,39 +300,69 @@ fn run_list(depth: usize, args: &[String], verbose: u8) -> Result<()> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = crate::utils::make_raw(&stdout, &stderr);
+
+    if output.status.success() && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("pnpm list --depth={}", depth),
+            &format!("rtk pnpm list --depth={}", depth),
+            "",
+            "",
+        );
+        return Ok(());
+    }
 
     // Parse output using PnpmListParser
     let parse_result = PnpmListParser::parse(&stdout);
     let mode = FormatMode::from_verbosity(verbose);
 
-    let filtered = match parse_result {
+    match parse_result {
         ParseResult::Full(data) => {
             if verbose > 0 {
                 eprintln!("pnpm list (Tier 1: Full JSON parse)");
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let shown = crate::guard::never_worse_rendered(&combined, &filtered);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track(
+                &format!("pnpm list --depth={}", depth),
+                &format!("rtk pnpm list --depth={}", depth),
+                &combined,
+                shown,
+            );
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
                 emit_degradation_warning("pnpm list", &warnings.join(", "));
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let shown = crate::guard::never_worse_rendered(&combined, &filtered);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track(
+                &format!("pnpm list --depth={}", depth),
+                &format!("rtk pnpm list --depth={}", depth),
+                &combined,
+                shown,
+            );
         }
-        ParseResult::Passthrough(raw) => {
+        ParseResult::Passthrough(_) => {
+            // Честный учёт Tier-3 сбоя парсера (#3339): сохраняем stdout+stderr и 0 экономии.
             emit_passthrough_warning("pnpm list", "All parsing tiers failed");
-            raw
+            let fallback = truncate_output(&combined, 500);
+            if !fallback.is_empty() {
+                println!("{}", fallback);
+            }
+            timer.track_passthrough(
+                &format!("pnpm list --depth={}", depth),
+                &format!("rtk pnpm list --depth={} (passthrough)", depth),
+            );
         }
-    };
-
-    let shown = crate::guard::never_worse_rendered(&stdout, &filtered); // 0.11.0: rtk injected the JSON format; not the caller's protocol
-    println!("{}", shown);
-
-    timer.track(
-        &format!("pnpm list --depth={}", depth),
-        &format!("rtk pnpm list --depth={}", depth),
-        &stdout,
-        shown,
-    );
+    }
 
     Ok(())
 }
@@ -352,47 +382,69 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<()> {
     let output = cmd.output_relayed().context("Failed to run pnpm outdated")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{}{}", stdout, stderr);
+    let combined = crate::utils::make_raw(&stdout, &stderr);
 
-    // Parse output using PnpmOutdatedParser
-    let parse_result = PnpmOutdatedParser::parse(&stdout);
-    let mode = FormatMode::from_verbosity(verbose);
     // 0.11.0 (upstream PR #2659): pnpm exits 1 when packages are outdated — a normal
     // answer — and non-zero on a real failure, which printed "All packages
     // up-to-date ✓". The exit code is propagated; an unparsed failure shows pnpm's text.
     let exit_code = crate::stream::status_to_exit_code(output.status);
-    let parsed = !matches!(parse_result, ParseResult::Passthrough(_));
 
-    let filtered = match parse_result {
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track("pnpm outdated", "rtk pnpm outdated", "", "");
+        return Ok(());
+    }
+
+    // Parse output using PnpmOutdatedParser
+    let parse_result = PnpmOutdatedParser::parse(&stdout);
+    let mode = FormatMode::from_verbosity(verbose);
+
+    match parse_result {
         ParseResult::Full(data) => {
             if verbose > 0 {
                 eprintln!("pnpm outdated (Tier 1: Full JSON parse)");
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let display = if filtered.trim().is_empty() {
+                "All packages up-to-date ✓".to_string()
+            } else {
+                filtered
+            };
+            let shown = crate::guard::never_worse_rendered(&combined, &display);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track("pnpm outdated", "rtk pnpm outdated", &combined, shown);
         }
         ParseResult::Degraded(data, warnings) => {
             if verbose > 0 {
                 emit_degradation_warning("pnpm outdated", &warnings.join(", "));
             }
-            data.format(mode)
+            let filtered = data.format(mode);
+            let display = if filtered.trim().is_empty() {
+                "All packages up-to-date ✓".to_string()
+            } else {
+                filtered
+            };
+            let shown = crate::guard::never_worse_rendered(&combined, &display);
+            if !shown.is_empty() {
+                println!("{}", shown);
+            }
+            timer.track("pnpm outdated", "rtk pnpm outdated", &combined, shown);
         }
-        ParseResult::Passthrough(raw) => {
+        ParseResult::Passthrough(_) => {
+            // Честный учёт Tier-3 сбоя парсера (#3339): сохраняем объединённый stdout+stderr и 0 экономии.
             emit_passthrough_warning("pnpm outdated", "All parsing tiers failed");
-            raw
+            let display = if exit_code != 0 {
+                combined.clone()
+            } else {
+                truncate_output(&combined, 500)
+            };
+            if !display.is_empty() {
+                println!("{}", display);
+            }
+            timer.track_passthrough("pnpm outdated", "rtk pnpm outdated (passthrough)");
         }
-    };
-
-    let display = if !parsed && exit_code != 0 {
-        combined.clone() // 0.11.0: a failure is pnpm's own text
-    } else if filtered.trim().is_empty() {
-        "All packages up-to-date ✓".to_string()
-    } else {
-        filtered
-    };
-    let shown = crate::guard::never_worse_rendered(&combined, &display); // 0.11.0: rtk injected the JSON format; not the caller's protocol
-    println!("{}", shown);
-
-    timer.track("pnpm outdated", "rtk pnpm outdated", &combined, shown);
+    }
 
     if exit_code != 0 {
         std::process::exit(exit_code); // 0.11.0 (upstream PR #2659)
@@ -423,18 +475,35 @@ fn run_install(args: &[String], verbose: u8) -> Result<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     if !output.status.success() {
-        print!("{stdout}");
-        eprint!("{stderr}");
-        let raw = format!("{stdout}{stderr}");
+        // При ошибке выводим и stdout (часто пустой stderr у pnpm!), и stderr.
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        let raw = crate::utils::make_raw(&stdout, &stderr);
         timer.track("pnpm install", "rtk pnpm install", &raw, &raw);
         std::process::exit(crate::stream::status_to_exit_code(output.status));
     }
 
-    let combined = format!("{}{}", stdout, stderr);
+    if output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("pnpm install {}", args.join(" ")),
+            &format!("rtk pnpm install {}", args.join(" ")),
+            "",
+            "",
+        );
+        return Ok(());
+    }
+
+    let combined = crate::utils::make_raw(&stdout, &stderr);
     let filtered = filter_pnpm_install(&combined);
 
     let shown = crate::guard::never_worse(&combined, &filtered);
-    println!("{}", shown);
+    if !shown.is_empty() {
+        println!("{}", shown);
+    }
 
     timer.track(
         &format!("pnpm install {}", args.join(" ")),
@@ -446,35 +515,86 @@ fn run_install(args: &[String], verbose: u8) -> Result<()> {
     Ok(())
 }
 
-/// Filter pnpm install output - remove progress bars, keep summary
+/// Фильтрует вывод `pnpm install`: буферизует рамки `╭…╰` и удаляет ТОЛЬКО баннер
+/// `Update available`, сохраняя деревья peer-зависимостей, логи сборки и ошибки в рамках `│`.
 fn filter_pnpm_install(output: &str) -> String {
-    let mut result = Vec::new();
+    if output.trim().is_empty() {
+        return String::new();
+    }
+
+    let mut result: Vec<String> = Vec::new();
+    let mut box_buffer: Vec<String> = Vec::new();
+    let mut in_box = false;
     let mut saw_progress = false;
 
     for line in output.lines() {
-        // Skip progress bars
-        if line.contains("Progress") || line.contains('│') || line.contains('%') {
+        let clean = crate::utils::strip_ansi(line);
+        let trimmed = clean.trim();
+
+        // Буферизуем рамку `╭…╰`, чтобы удалить только update-notifier ("Update available").
+        if !in_box && trimmed.starts_with('╭') {
+            in_box = true;
+            box_buffer.clear();
+            box_buffer.push(line.to_string());
+            continue;
+        }
+        if in_box {
+            box_buffer.push(line.to_string());
+            if trimmed.starts_with('╰') {
+                let is_update_notifier = box_buffer
+                    .iter()
+                    .any(|box_line| crate::utils::strip_ansi(box_line).contains("Update available"));
+                if !is_update_notifier {
+                    result.append(&mut box_buffer);
+                } else {
+                    box_buffer.clear();
+                }
+                in_box = false;
+            }
+            continue;
+        }
+
+        // Пропускаем только строки прогресса, но сохраняем строки с `│` (peer-dep деревья, ошибки).
+        if trimmed.starts_with("Progress:") || trimmed.contains("Progress: resolved") {
             saw_progress = true;
             continue;
         }
 
-        if saw_progress && line.trim().is_empty() {
+        if saw_progress && trimmed.is_empty() {
             continue;
         }
 
-        // Keep error lines
-        if line.contains("ERR") || line.contains("error") || line.contains("ERROR") {
-            result.push(line.to_string());
+        if trimmed.is_empty() {
             continue;
         }
 
-        // Keep summary lines
-        if line.contains("packages in")
-            || line.contains("dependencies")
-            || line.starts_with('+')
-            || line.starts_with('-')
+        // Сохраняем ошибки, предупреждения, деревья зависимостей (`│`, `├`, `└`) и сводку.
+        if trimmed.contains("ERR")
+            || trimmed.contains("error")
+            || trimmed.contains("ERROR")
+            || trimmed.contains("WARN")
+            || trimmed.contains('│')
+            || trimmed.contains('├')
+            || trimmed.contains('└')
+            || trimmed.contains("packages in")
+            || trimmed.contains("dependencies")
+            || trimmed.starts_with("Packages:")
+            || trimmed.starts_with("Done in")
+            || trimmed.starts_with("Already up to date")
+            || trimmed.starts_with('+')
+            || trimmed.starts_with('-')
         {
-            result.push(line.trim().to_string());
+            result.push(line.to_string());
+        }
+    }
+
+    // Незакрытая рамка (например обрезанный вывод) не теряется.
+    if in_box && !box_buffer.is_empty() {
+        let is_update_notifier = box_buffer
+            .iter()
+            .any(|box_line| crate::utils::strip_ansi(box_line).contains("Update available"));
+        if !is_update_notifier {
+            result.extend(box_buffer);
         }
     }
 
@@ -558,5 +678,35 @@ mod tests {
         // Test that run_passthrough compiles and has correct signature
         let _args: Vec<OsString> = vec![OsString::from("help")];
         // Compile-time verification that the function exists with correct signature
+    }
+
+    #[test]
+    fn test_pnpm_install_drops_only_update_notifier_box_and_keeps_peer_trees() {
+        let input = "\
+Progress: resolved 42, reused 40, downloaded 2, added 2
+╭──────────────────────────────────────────╮
+│   Update available! 9.0.0 → 10.0.0       │
+│   Changelog: https://pnpm.io/changelog   │
+╰──────────────────────────────────────────╯
+Packages: +2
+╭──────────────────────────────────────────╮
+│  ERR_PNPM_PEER_DEP_ISSUES  Unmet peers   │
+╰──────────────────────────────────────────╯
+.
+└─┬ react-dom 18.2.0
+  │ ├─✕ unmet peer react@^18.2.0: found 17.0.2
+Done in 1.2s
+";
+        let out = filter_pnpm_install(input);
+        assert!(!out.contains("Update available"), "{out}");
+        assert!(!out.contains("Progress: resolved"), "{out}");
+        assert!(out.contains("ERR_PNPM_PEER_DEP_ISSUES"), "{out}");
+        assert!(out.contains("unmet peer react@^18.2.0"), "{out}");
+        assert!(out.contains("Done in 1.2s"), "{out}");
+    }
+
+    #[test]
+    fn test_pnpm_install_empty_input_returns_empty() {
+        assert_eq!(filter_pnpm_install(""), "");
     }
 }

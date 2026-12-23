@@ -36,20 +36,34 @@ pub fn run(args: &[String], verbose: u8, skip_env: bool) -> Result<()> {
         .status
         .code()
         .unwrap_or(if output.status.success() { 0 } else { 1 });
+
+    // Инвариант пустого успеха (US-004): тихий `bun run typecheck` / `bun -e` с 0 байт вывода
+    // возвращает ровно 0 байт вместо синтетической сводки `ok ✓`.
+    if exit_code == 0 && output.stdout.is_empty() && output.stderr.is_empty() {
+        timer.track(
+            &format!("bun {}", args.join(" ")),
+            &format!("rtk bun {}", args.join(" ")),
+            "",
+            "",
+        );
+        return Ok(());
+    }
+
     // 0.11.0 (US-008): "✓ bun … errors: 0" beside a non-zero exit is a false pass.
     let rendered = crate::guard::guard_exit(&raw, exit_code, "bun", &render_bun_output(args, &raw, verbose));
+    let shown = crate::guard::never_worse(&raw, &rendered);
 
     if let Some(hint) = crate::tee::tee_and_hint(&raw, "bun", exit_code) {
-        println!("{}\n{}", rendered, hint);
-    } else {
-        println!("{}", rendered);
+        println!("{}\n{}", shown, hint);
+    } else if !shown.is_empty() {
+        println!("{}", shown);
     }
 
     timer.track(
         &format!("bun {}", args.join(" ")),
         &format!("rtk bun {}", args.join(" ")),
         &raw,
-        &rendered,
+        shown,
     );
 
     if !output.status.success() {

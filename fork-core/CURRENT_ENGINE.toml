@@ -1,11 +1,11 @@
 schema_version = 1
-engine_version = "1.1.0-fork.1"
+engine_version = "1.4.0-fork.1"
 hzr_release_line = "0.12.x"
 parent_snapshot_sha256 = "f4296ec404f461d6fc03c966c0dc79caee6c3118a73d1ed1a078ded5529f0a16"
 manifest = "CURRENT_ENGINE_V1.tsv"
-manifest_sha256 = "8e47e3fe875c421c3144caa767b37d93b732b58fd7f0d66693fd23af0931931b"
+manifest_sha256 = "b19068b412452455f34849fe5c27dfcaff7b21062a64f12e821e767a80f7bc8a"
 content_manifest = "CURRENT_SHA256SUMS"
-content_manifest_sha256 = "ea897662d733fa58fbb25235e80ef1c3d6bb7ec125a932134416b2ca27c10710"
+content_manifest_sha256 = "a3b93c2cfabdcdab6c65945c2ee88832f6fccf770fbb9db1106aad498e7fa0a2"
 files = "CURRENT_FILES"
 included_file_count = 496
 selection = "HZR-owned current engine files, derived from immutable snapshot v2 and enumerated by CURRENT_FILES"
