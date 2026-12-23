@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -7,7 +7,8 @@ use thiserror::Error;
 
 use crate::bounded_file::{BoundedFileError, read_bounded_regular_file};
 
-pub const BUILTIN_PRICING_CATALOG_IDENTITY: &str = "hzr-public-api-pricing-2026-11-05-v1"; // 0.12.2: catalog re-verified 2026-11-05 (Sonnet 5.5, Haiku 5.5, GPT-6.1, Gemini 4 Argon, Mistral Large 4)
+// Актуальный встроенный каталог публичных цен API на 2026-12-24 (TTL 90 дней, мягкое устаревание).
+pub const BUILTIN_PRICING_CATALOG_IDENTITY: &str = "hzr-public-api-pricing-2026-12-24-v1";
 pub const PRICING_CATALOG_SCHEMA_VERSION: u16 = 1;
 pub const PRICING_OVERRIDE_MAX_BYTES: u64 = 1_048_576;
 pub const PROVIDER_RECEIPT_MAX_AGE_MS: u64 = 366 * 24 * 60 * 60 * 1_000;
@@ -62,6 +63,11 @@ pub struct TokenRates {
     pub cache_write_microunits_per_million: Option<u64>,
     pub cache_write_5m_microunits_per_million: Option<u64>,
     pub cache_write_1h_microunits_per_million: Option<u64>,
+    // Раздельные тарифы записи кэша OpenAI (30 минут и 12 часов).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_microunits_per_million: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_microunits_per_million: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,6 +160,11 @@ pub struct PublicEstimate {
     pub source_url: String,
     pub retrieved_at: String,
     pub disclaimer: String,
+    // Признак мягкого устаревания справочной цены (старше max_age_days, но без истёкшего valid_until).
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_age_days: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -174,6 +185,33 @@ pub struct RawPublicEstimate {
     pub source_url: String,
     pub retrieved_at: String,
     pub disclaimer: String,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_age_days: Option<u32>,
+}
+
+/// Запись каталога, срок действия (`valid_until`) которой истекает в ближайшем окне предупреждения.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpcomingExpiration {
+    pub version: String,
+    pub model: String,
+    pub method: String,
+    pub valid_until: String,
+    pub days_remaining: i64,
+}
+
+/// Состояние свежести справочного каталога цен для `hzr doctor` и `hzr billing catalog`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CatalogFreshness {
+    pub identity: String,
+    pub retrieved_at: String,
+    pub max_age_days: Option<u64>,
+    pub age_days: Option<u32>,
+    pub stale: bool,
+    pub active_entries: usize,
+    pub expired_entries: usize,
+    pub upcoming_expirations: Vec<UpcomingExpiration>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,9 +274,131 @@ pub enum BillingError {
     ArithmeticOverflow,
 }
 
+impl PricingCatalog {
+    /// Возвращает путь к локально обновлённому каталогу цен в `data_dir`.
+    pub fn local_updated_path(data_dir: &Path) -> PathBuf {
+        local_updated_catalog_path(data_dir)
+    }
+
+    /// Проверяет и парсит сырой JSON каталога цен перед атомарной установкой.
+    pub fn validate_json(raw: &str) -> Result<Self, BillingError> {
+        validate_catalog_json(raw)
+    }
+
+    /// Загружает каталог по слоям: встроенный < `<data_dir>/pricing/catalog.json` < `[billing].pricing_file`.
+    pub fn load_layered(
+        data_dir: &Path,
+        user_override: Option<&Path>,
+    ) -> Result<Self, BillingError> {
+        load_pricing_catalog_layered(data_dir, user_override)
+    }
+
+    /// Вычисляет состояние свежести каталога на текущую дату.
+    pub fn freshness(&self) -> CatalogFreshness {
+        catalog_freshness(self)
+    }
+
+    /// Вычисляет состояние свежести каталога на указанную календарную дату (`YYYY-MM-DD`).
+    pub fn freshness_at(&self, date: &str) -> Result<CatalogFreshness, BillingError> {
+        let days = date_to_unix_days(date).ok_or_else(|| {
+            BillingError::InvalidCatalog(format!("invalid freshness reference date: {date}"))
+        })?;
+        Ok(catalog_freshness_at(self, days))
+    }
+}
+
+/// Возвращает путь к локально обновлённому каталогу цен (`<data_dir>/pricing/catalog.json`).
+pub fn local_updated_catalog_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pricing").join("catalog.json")
+}
+
+/// Валидирует JSON каталога цен с ограничением размера до `PRICING_OVERRIDE_MAX_BYTES`.
+pub fn validate_catalog_json(raw: &str) -> Result<PricingCatalog, BillingError> {
+    if raw.len() as u64 > PRICING_OVERRIDE_MAX_BYTES {
+        return Err(BillingError::CatalogTooLarge {
+            path: Path::new("<pricing-catalog-json>").to_path_buf(),
+            max_bytes: PRICING_OVERRIDE_MAX_BYTES,
+        });
+    }
+    let mut catalog: PricingCatalog =
+        serde_json::from_str(raw).map_err(|source| BillingError::CatalogParse {
+            path: Path::new("<pricing-catalog-json>").to_path_buf(),
+            source,
+        })?;
+    normalize_catalog_entries(&mut catalog);
+    validate_catalog(&catalog)?;
+    Ok(catalog)
+}
+
+/// Вычисляет состояние свежести каталога на текущую дату.
+pub fn catalog_freshness(catalog: &PricingCatalog) -> CatalogFreshness {
+    catalog_freshness_at(catalog, current_unix_days())
+}
+
+/// Вычисляет состояние свежести каталога на заданный день Unix-эпохи.
+pub fn catalog_freshness_at(catalog: &PricingCatalog, current_days: i64) -> CatalogFreshness {
+    const EXPIRATION_WARNING_WINDOW_DAYS: i64 = 30;
+    let retrieved_days = date_to_unix_days(&catalog.retrieved_at);
+    let age_days = retrieved_days
+        .and_then(|retrieved| u32::try_from(current_days.saturating_sub(retrieved).max(0)).ok());
+    let stale = catalog.max_age_days.is_some_and(|max_age| {
+        retrieved_days.is_none_or(|retrieved| {
+            current_days > retrieved.saturating_add(i64::try_from(max_age).unwrap_or(i64::MAX))
+        })
+    });
+
+    let mut active_entries = 0_usize;
+    let mut expired_entries = 0_usize;
+    let mut upcoming_expirations = Vec::new();
+
+    for entry in &catalog.entries {
+        let Some(effective_days) = date_to_unix_days(&entry.effective_at) else {
+            continue;
+        };
+        let expiry_days = entry.valid_until.as_deref().and_then(date_to_unix_days);
+        if expiry_days.is_some_and(|expiry| current_days > expiry) {
+            expired_entries += 1;
+            continue;
+        }
+        if current_days >= effective_days {
+            active_entries += 1;
+            if let (Some(valid_until), Some(expiry)) = (entry.valid_until.as_deref(), expiry_days) {
+                let remaining = expiry - current_days;
+                if (0..=EXPIRATION_WARNING_WINDOW_DAYS).contains(&remaining) {
+                    upcoming_expirations.push(UpcomingExpiration {
+                        version: entry.version.clone(),
+                        model: entry.model.clone(),
+                        method: entry.method.clone(),
+                        valid_until: valid_until.to_owned(),
+                        days_remaining: remaining,
+                    });
+                }
+            }
+        }
+    }
+
+    upcoming_expirations.sort_by(|left, right| {
+        left.days_remaining
+            .cmp(&right.days_remaining)
+            .then_with(|| left.version.cmp(&right.version))
+    });
+
+    CatalogFreshness {
+        identity: catalog.identity.clone(),
+        retrieved_at: catalog.retrieved_at.clone(),
+        max_age_days: catalog.max_age_days,
+        age_days,
+        stale,
+        active_entries,
+        expired_entries,
+        upcoming_expirations,
+    }
+}
+
 pub fn builtin_pricing_catalog() -> Result<PricingCatalog, BillingError> {
+    // Вкомпилированный базовый каталог публичных цен API на 2026-12-24.
     let mut catalog: PricingCatalog = serde_json::from_str(include_str!(
-        "../../../data/pricing/public-api-pricing-2026-11-05-v1.json" // 0.12.2: dated catalog file moves with its identity
+        "../../../data/pricing/public-api-pricing-2026-12-24-v1.json"
     ))
     .map_err(|source| BillingError::CatalogParse {
         path: Path::new("<embedded-public-pricing>").to_path_buf(),
@@ -249,11 +409,44 @@ pub fn builtin_pricing_catalog() -> Result<PricingCatalog, BillingError> {
     Ok(catalog)
 }
 
+/// Загружает встроенный каталог с необязательным пользовательским переопределением.
 pub fn load_pricing_catalog(user_override: Option<&Path>) -> Result<PricingCatalog, BillingError> {
-    let mut catalog = builtin_pricing_catalog()?;
+    let catalog = builtin_pricing_catalog()?;
     let Some(path) = user_override else {
         return Ok(catalog);
     };
+    merge_override_file(catalog, path)
+}
+
+/// Загружает каталог по слоям: встроенный < `<data_dir>/pricing/catalog.json` (если валиден и не старее) < `user_override`.
+pub fn load_pricing_catalog_layered(
+    data_dir: &Path,
+    user_override: Option<&Path>,
+) -> Result<PricingCatalog, BillingError> {
+    let mut catalog = builtin_pricing_catalog()?;
+    let local_path = local_updated_catalog_path(data_dir);
+    if std::fs::symlink_metadata(&local_path).is_ok()
+        && let Ok(bytes) = read_pricing_override(&local_path)
+        && let Ok(mut local_catalog) = serde_json::from_slice::<PricingCatalog>(&bytes)
+    {
+        normalize_catalog_entries(&mut local_catalog);
+        let is_not_older = date_to_unix_days(&local_catalog.retrieved_at)
+            .zip(date_to_unix_days(&catalog.retrieved_at))
+            .is_some_and(|(local_days, builtin_days)| local_days >= builtin_days);
+        if is_not_older
+            && validate_catalog(&local_catalog).is_ok()
+            && let Ok(merged) = merge_catalog_layer(catalog.clone(), local_catalog, &bytes)
+        {
+            catalog = merged;
+        }
+    }
+    let Some(path) = user_override else {
+        return Ok(catalog);
+    };
+    merge_override_file(catalog, path)
+}
+
+fn merge_override_file(base: PricingCatalog, path: &Path) -> Result<PricingCatalog, BillingError> {
     let bytes = read_pricing_override(path)?;
     let mut override_catalog: PricingCatalog =
         serde_json::from_slice(&bytes).map_err(|source| BillingError::CatalogParse {
@@ -262,23 +455,42 @@ pub fn load_pricing_catalog(user_override: Option<&Path>) -> Result<PricingCatal
         })?;
     normalize_catalog_entries(&mut override_catalog);
     validate_catalog(&override_catalog)?;
-    let mut merged = catalog
-        .entries
-        .into_iter()
-        .map(|entry| (entry_key(&entry), entry))
-        .collect::<BTreeMap<_, _>>();
-    for entry in override_catalog.entries {
-        merged.insert(entry_key(&entry), entry);
+    merge_catalog_layer(base, override_catalog, &bytes)
+}
+
+/// Накладывает слой каталога поверх базового, заменяя только пересекающиеся по датам записи с тем же ключом модели.
+fn merge_catalog_layer(
+    mut base: PricingCatalog,
+    overlay: PricingCatalog,
+    overlay_bytes: &[u8],
+) -> Result<PricingCatalog, BillingError> {
+    let mut entries = base.entries;
+    for overlay_entry in overlay.entries {
+        let overlay_key = entry_identity_key(&overlay_entry);
+        let overlay_window = entry_date_window(&overlay_entry);
+        entries.retain(|existing| {
+            if entry_identity_key(existing) != overlay_key {
+                return true;
+            }
+            match (entry_date_window(existing), overlay_window) {
+                (Some((s1, e1)), Some((s2, e2))) => !windows_overlap(s1, e1, s2, e2),
+                _ => false,
+            }
+        });
+        entries.push(overlay_entry);
     }
-    let override_sha256 = hex::encode(Sha256::digest(&bytes));
-    catalog.identity = format!(
+    let overlay_sha256 = hex::encode(Sha256::digest(overlay_bytes));
+    base.identity = format!(
         "{}+{}@sha256:{}",
-        catalog.identity, override_catalog.identity, override_sha256
+        base.identity, overlay.identity, overlay_sha256
     );
-    catalog.retrieved_at = catalog.retrieved_at.max(override_catalog.retrieved_at);
-    catalog.entries = merged.into_values().collect();
-    validate_catalog(&catalog)?;
-    Ok(catalog)
+    base.retrieved_at = base.retrieved_at.max(overlay.retrieved_at);
+    if overlay.max_age_days.is_some() {
+        base.max_age_days = overlay.max_age_days;
+    }
+    base.entries = entries;
+    validate_catalog(&base)?;
+    Ok(base)
 }
 
 fn read_pricing_override(path: &Path) -> Result<Vec<u8>, BillingError> {
@@ -380,7 +592,7 @@ pub fn price_receipt(
     receipt: &ProviderEconomicReceipt,
 ) -> Result<PublicEstimate, BillingError> {
     validate_receipt(receipt)?;
-    let entry = find_entry(
+    let matched = find_entry(
         catalog,
         &receipt.harness,
         &receipt.provider,
@@ -388,6 +600,7 @@ pub fn price_receipt(
         &receipt.method,
         receipt.request_input_tokens,
     )?;
+    let entry = matched.entry;
     if entry.currency != receipt.currency {
         return Err(BillingError::PricingUnavailable(format!(
             "catalog currency {} does not match receipt currency {}",
@@ -410,6 +623,8 @@ pub fn price_receipt(
         source_url: entry.source_url.clone(),
         retrieved_at: entry.retrieved_at.clone().unwrap_or_default(),
         disclaimer: "Preliminary public-list-price estimate; not a provider invoice or billed amount. Contract, region, tier, discounts, taxes, and tool fees may differ.".into(),
+        stale: matched.stale,
+        catalog_age_days: matched.catalog_age_days,
     })
 }
 
@@ -417,7 +632,7 @@ pub fn price_avoided_input_tokens(
     catalog: &PricingCatalog,
     request: RawPublicEstimateRequest<'_>,
 ) -> Result<RawPublicEstimate, BillingError> {
-    let entry = find_entry(
+    let matched = find_entry(
         catalog,
         request.harness,
         request.provider,
@@ -425,6 +640,7 @@ pub fn price_avoided_input_tokens(
         request.method,
         request.request_input_tokens,
     )?;
+    let entry = matched.entry;
     let rate = match request.basis {
         "input" => entry.rates.input_microunits_per_million,
         "cache_read" => entry.rates.cache_read_microunits_per_million,
@@ -459,6 +675,8 @@ pub fn price_avoided_input_tokens(
         source_url: entry.source_url.clone(),
         retrieved_at: entry.retrieved_at.clone().unwrap_or_default(),
         disclaimer: "Preliminary potential savings from estimated avoided tool-output tokens priced as future model input; not usage, an invoice, or a billed amount.".into(),
+        stale: matched.stale,
+        catalog_age_days: matched.catalog_age_days,
     })
 }
 
@@ -475,6 +693,8 @@ pub struct SingleUsagePrice {
     pub microunits: u64,
     pub price_table_identity: String,
     pub entry_version: String,
+    pub stale: bool,
+    pub catalog_age_days: Option<u32>,
 }
 
 /// The catalog coordinates of one usage observation.
@@ -492,15 +712,15 @@ pub struct SingleUsageRequest<'a> {
 
 /// Price one normalized usage observation against the catalog.
 ///
-/// Every failure mode — unknown model, unknown method, a nonzero dimension with
-/// no rate, a missing context tier, an expired or stale entry, arithmetic
-/// overflow — comes back as a [`BillingError`] with its reason. None of them is
-/// a zero.
+/// Every hard failure mode — unknown model, unknown method, a nonzero dimension
+/// with no rate, a missing context tier, an expired `valid_until`, arithmetic
+/// overflow — comes back as a [`BillingError`] with its reason. Soft catalog
+/// staleness past `max_age_days` succeeds with `stale = true`.
 pub fn price_single_usage(
     catalog: &PricingCatalog,
     request: SingleUsageRequest<'_>,
 ) -> Result<SingleUsagePrice, BillingError> {
-    let entry = find_entry(
+    let matched = find_entry(
         catalog,
         request.harness,
         request.provider,
@@ -508,6 +728,7 @@ pub fn price_single_usage(
         request.method,
         request.request_input_tokens,
     )?;
+    let entry = matched.entry;
     if entry.currency != request.currency {
         return Err(BillingError::PricingUnavailable(format!(
             "catalog currency {} does not match reported currency {}",
@@ -519,6 +740,8 @@ pub fn price_single_usage(
         microunits: price_usage(request.usage, entry.rates)?,
         price_table_identity: catalog.identity.clone(),
         entry_version: entry.version.clone(),
+        stale: matched.stale,
+        catalog_age_days: matched.catalog_age_days,
     })
 }
 
@@ -528,13 +751,40 @@ pub fn receipt_payload_hash(receipt: &ProviderEconomicReceipt) -> Result<String,
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
+/// Результат поиска активной записи каталога с флагом мягкого устаревания.
+struct MatchedEntry<'a> {
+    entry: &'a PricingEntry,
+    stale: bool,
+    catalog_age_days: Option<u32>,
+}
+
+/// Проверяет, пересекаются ли два включительных интервала дат `[s1, e1]` и `[s2, e2]`.
+fn windows_overlap(s1: i64, e1: Option<i64>, s2: i64, e2: Option<i64>) -> bool {
+    let end1 = e1.unwrap_or(i64::MAX);
+    let end2 = e2.unwrap_or(i64::MAX);
+    s1 <= end2 && s2 <= end1
+}
+
+fn entry_date_window(entry: &PricingEntry) -> Option<(i64, Option<i64>)> {
+    let start = date_to_unix_days(&entry.effective_at)?;
+    let end = match entry.valid_until.as_deref() {
+        Some(value) => Some(date_to_unix_days(value)?),
+        None => None,
+    };
+    Some((start, end))
+}
+
+type ResolvableNameKey = (String, String, String, String);
+type DateWindow = (i64, Option<i64>);
+
 fn validate_catalog(catalog: &PricingCatalog) -> Result<(), BillingError> {
     if catalog.schema_version != PRICING_CATALOG_SCHEMA_VERSION {
         return Err(BillingError::InvalidCatalog(format!(
             "schema_version must be {PRICING_CATALOG_SCHEMA_VERSION}"
         )));
     }
-    if !valid_identifier(&catalog.identity, 192)
+    // Допускаем до 384 символов для составного идентификатора слоёв (builtin + local@sha256 + override@sha256).
+    if !valid_identifier(&catalog.identity, 384)
         || date_to_unix_days(&catalog.retrieved_at).is_none()
         || catalog.entries.len() > 2048
     {
@@ -542,25 +792,28 @@ fn validate_catalog(catalog: &PricingCatalog) -> Result<(), BillingError> {
             "invalid identity or too many entries".into(),
         ));
     }
-    let mut keys = BTreeSet::new();
-    let mut resolvable_names = BTreeSet::new();
+    let mut seen_versions = BTreeSet::new();
+    // Карта активных окон по нормализованному имени модели/алиаса для проверки непересечения дат.
+    let mut name_windows: BTreeMap<ResolvableNameKey, Vec<DateWindow>> = BTreeMap::new();
     for entry in &catalog.entries {
+        let Some((effective_days, valid_until_days)) = entry_date_window(entry) else {
+            return Err(BillingError::InvalidCatalog(format!(
+                "invalid entry {}",
+                entry.version
+            )));
+        };
         if !valid_identifier(&entry.version, 128)
             || !valid_identifier(&entry.harness, 64)
             || !valid_identifier(&entry.provider, 64)
             || !valid_identifier(&entry.model, 128)
             || !valid_identifier(&entry.method, 64)
             || !valid_identifier(&entry.currency, 8)
-            || date_to_unix_days(&entry.effective_at).is_none()
             || entry
                 .retrieved_at
                 .as_deref()
                 .is_none_or(|date| date_to_unix_days(date).is_none())
             || entry.max_age_days.is_some_and(|days| days == 0)
-            || entry
-                .valid_until
-                .as_deref()
-                .is_some_and(|date| date_to_unix_days(date).is_none())
+            || valid_until_days.is_some_and(|end| effective_days > end)
             || entry
                 .min_context_tokens
                 .zip(entry.max_context_tokens_exclusive)
@@ -583,24 +836,35 @@ fn validate_catalog(catalog: &PricingCatalog) -> Result<(), BillingError> {
                 entry.version
             )));
         }
-        if !keys.insert(entry_key(entry)) {
+        if !seen_versions.insert(entry.version.clone()) {
             return Err(BillingError::InvalidCatalog(format!(
-                "duplicate pricing key for {}",
+                "duplicate pricing entry version {}",
                 entry.version
             )));
         }
-        for name in std::iter::once(&entry.model).chain(entry.aliases.iter()) {
-            if !resolvable_names.insert((
-                entry.harness.clone(),
-                entry.provider.clone(),
-                entry.method.clone(),
-                name.clone(),
-            )) {
+        // Дедуплицируем регистровые варианты имени внутри одной записи перед межзаписной проверкой.
+        let entry_names = std::iter::once(&entry.model)
+            .chain(entry.aliases.iter())
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        for name_lower in entry_names {
+            let bucket = name_windows
+                .entry((
+                    entry.harness.clone(),
+                    entry.provider.clone(),
+                    entry.method.clone(),
+                    name_lower.clone(),
+                ))
+                .or_default();
+            if bucket.iter().any(|&(prev_start, prev_end)| {
+                windows_overlap(effective_days, valid_until_days, prev_start, prev_end)
+            }) {
                 return Err(BillingError::InvalidCatalog(format!(
-                    "overlapping model or alias {name} for {}/{}/{}",
+                    "overlapping model or alias {name_lower} for {}/{}/{}",
                     entry.harness, entry.provider, entry.method
                 )));
             }
+            bucket.push((effective_days, valid_until_days));
         }
     }
     Ok(())
@@ -626,7 +890,9 @@ fn price_usage(usage: ProviderTokenUsage, rates: TokenRates) -> Result<u64, Bill
         (
             "cache_write",
             usage.cache_write_tokens,
-            rates.cache_write_microunits_per_million,
+            rates
+                .cache_write_microunits_per_million
+                .or(rates.cache_write_30m_microunits_per_million),
         ),
         (
             "cache_write_5m",
@@ -665,8 +931,25 @@ fn signed_difference(baseline: u64, delivered: u64) -> Result<i64, BillingError>
     i64::try_from(baseline - delivered).map_err(|_| BillingError::ArithmeticOverflow)
 }
 
+/// Регистронезависимое сопоставление имени модели или её документированного алиаса.
 fn model_matches(entry: &PricingEntry, model: &str) -> bool {
-    entry.model == model || entry.aliases.iter().any(|alias| alias == model)
+    entry.model.eq_ignore_ascii_case(model)
+        || entry
+            .aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(model))
+}
+
+fn entry_staleness(entry: &PricingEntry, current_days: i64) -> (bool, Option<u32>) {
+    let retrieved_days = entry.retrieved_at.as_deref().and_then(date_to_unix_days);
+    let age_days = retrieved_days
+        .and_then(|retrieved| u32::try_from(current_days.saturating_sub(retrieved).max(0)).ok());
+    let stale = entry.max_age_days.is_some_and(|max_age| {
+        retrieved_days.is_none_or(|retrieved| {
+            current_days > retrieved.saturating_add(i64::try_from(max_age).unwrap_or(i64::MAX))
+        })
+    });
+    (stale, age_days)
 }
 
 fn find_entry<'a>(
@@ -676,7 +959,28 @@ fn find_entry<'a>(
     model: &str,
     method: &str,
     request_input_tokens: Option<u64>,
-) -> Result<&'a PricingEntry, BillingError> {
+) -> Result<MatchedEntry<'a>, BillingError> {
+    find_entry_at(
+        catalog,
+        harness,
+        provider,
+        model,
+        method,
+        request_input_tokens,
+        current_unix_days(),
+    )
+}
+
+/// Подбирает единственную активную запись каталога на конкретный день `current_days`.
+fn find_entry_at<'a>(
+    catalog: &'a PricingCatalog,
+    harness: &str,
+    provider: &str,
+    model: &str,
+    method: &str,
+    request_input_tokens: Option<u64>,
+    current_days: i64,
+) -> Result<MatchedEntry<'a>, BillingError> {
     let matches = catalog
         .entries
         .iter()
@@ -687,87 +991,97 @@ fn find_entry<'a>(
                 && model_matches(entry, model)
         })
         .collect::<Vec<_>>();
-    match matches.as_slice() {
-        [entry] => {
-            let current_days = current_unix_days();
-            if date_to_unix_days(&entry.effective_at)
-                .is_none_or(|effective| current_days < effective)
-            {
-                return Err(BillingError::PricingUnavailable(format!(
-                    "catalog entry {} is not effective until {}",
-                    entry.version, entry.effective_at
-                )));
-            }
-            if entry
-                .valid_until
-                .as_deref()
-                .is_some_and(pricing_date_expired)
-            {
+    if matches.is_empty() {
+        return Err(BillingError::PricingUnavailable(format!(
+            "no exact catalog entry for harness={harness} provider={provider} model={model} method={method}"
+        )));
+    }
+
+    let mut active = Vec::new();
+    let mut expired: Vec<(&PricingEntry, i64)> = Vec::new();
+    let mut future: Vec<(&PricingEntry, i64)> = Vec::new();
+
+    for entry in matches {
+        let Some((effective_days, valid_until_days)) = entry_date_window(entry) else {
+            return Err(BillingError::PricingUnavailable(format!(
+                "catalog entry {} has invalid effective date metadata",
+                entry.version
+            )));
+        };
+        if let Some(expiry_days) = valid_until_days
+            && current_days > expiry_days
+        {
+            expired.push((entry, expiry_days));
+        } else if current_days < effective_days {
+            future.push((entry, effective_days));
+        } else {
+            active.push(entry);
+        }
+    }
+
+    let entry = match active.as_slice() {
+        [entry] => *entry,
+        [] => {
+            if let Some((latest_expired, _)) = expired.iter().max_by_key(|(_, day)| *day) {
                 return Err(BillingError::PricingUnavailable(format!(
                     "catalog entry {} expired on {}",
-                    entry.version,
-                    entry.valid_until.as_deref().unwrap_or_default()
+                    latest_expired.version,
+                    latest_expired.valid_until.as_deref().unwrap_or_default()
                 )));
             }
-            let retrieved_at = entry.retrieved_at.as_deref().unwrap_or_default();
-            if entry.max_age_days.is_some_and(|max_age| {
-                date_to_unix_days(retrieved_at).is_none_or(|retrieved| {
-                    current_days
-                        > retrieved.saturating_add(i64::try_from(max_age).unwrap_or(i64::MAX))
-                })
-            }) {
+            if let Some((earliest_future, _)) = future.iter().min_by_key(|(_, day)| *day) {
                 return Err(BillingError::PricingUnavailable(format!(
-                    "catalog entry {} is stale: retrieved {} with max_age_days={}",
-                    entry.version,
-                    retrieved_at,
-                    entry.max_age_days.unwrap_or_default()
+                    "catalog entry {} is not effective until {}",
+                    earliest_future.version, earliest_future.effective_at
                 )));
             }
-            if entry.min_context_tokens.is_some() || entry.max_context_tokens_exclusive.is_some() {
-                let context = request_input_tokens.ok_or_else(|| {
-                    BillingError::PricingUnavailable(format!(
-                        "catalog entry {} requires explicit request_input_tokens (actual priced-request input, not model capacity)",
-                        entry.version
-                    ))
-                })?;
-                if entry
-                    .min_context_tokens
-                    .is_some_and(|minimum| context < minimum)
-                    || entry
-                        .max_context_tokens_exclusive
-                        .is_some_and(|maximum| context >= maximum)
-                {
-                    return Err(BillingError::PricingUnavailable(format!(
-                        "request_input_tokens={context} does not match catalog entry {}",
-                        entry.version
-                    )));
-                }
-            }
-            Ok(entry)
+            return Err(BillingError::PricingUnavailable(format!(
+                "no active catalog entry for harness={harness} provider={provider} model={model} method={method}"
+            )));
         }
-        [] => Err(BillingError::PricingUnavailable(format!(
-            "no exact catalog entry for harness={harness} provider={provider} model={model} method={method}"
-        ))),
-        _ => Err(BillingError::PricingUnavailable(
-            "model alias resolves to multiple catalog entries".into(),
-        )),
-    }
-}
-
-fn pricing_date_expired(valid_until: &str) -> bool {
-    let Some(expiry_days) = date_to_unix_days(valid_until) else {
-        return true;
+        _ => {
+            return Err(BillingError::PricingUnavailable(
+                "model alias resolves to multiple active catalog entries".into(),
+            ));
+        }
     };
-    current_unix_days() > expiry_days
+
+    if entry.min_context_tokens.is_some() || entry.max_context_tokens_exclusive.is_some() {
+        let context = request_input_tokens.ok_or_else(|| {
+            BillingError::PricingUnavailable(format!(
+                "catalog entry {} requires explicit request_input_tokens (actual priced-request input, not model capacity)",
+                entry.version
+            ))
+        })?;
+        if entry
+            .min_context_tokens
+            .is_some_and(|minimum| context < minimum)
+            || entry
+                .max_context_tokens_exclusive
+                .is_some_and(|maximum| context >= maximum)
+        {
+            return Err(BillingError::PricingUnavailable(format!(
+                "request_input_tokens={context} does not match catalog entry {}",
+                entry.version
+            )));
+        }
+    }
+
+    let (stale, catalog_age_days) = entry_staleness(entry, current_days);
+    Ok(MatchedEntry {
+        entry,
+        stale,
+        catalog_age_days,
+    })
 }
 
-/// 1.1.0: the day the built-in catalog was read; test builds price on this day.
+/// Дата верификации встроенного каталога; тестовые сборки фиксируют часы на этом дне.
 #[cfg(any(test, feature = "pricing-test-clock"))]
-const BUILTIN_CATALOG_RETRIEVED_AT: &str = "2026-11-05"; // 0.12.2: follows the catalog
+const BUILTIN_CATALOG_RETRIEVED_AT: &str = "2026-12-24";
 
 fn current_unix_days() -> i64 {
-    // 1.1.0: a test must not start failing because the calendar moved past the catalog's
-    // max_age. Production keeps the wall clock, so a stale catalog still prices nothing.
+    // В тестах время фиксируется на дате каталога, чтобы CI оставался детерминированным;
+    // в продакшене используется системное время с мягкой пометкой `stale`.
     #[cfg(any(test, feature = "pricing-test-clock"))]
     {
         date_to_unix_days(BUILTIN_CATALOG_RETRIEVED_AT).unwrap_or(0)
@@ -817,10 +1131,12 @@ fn valid_identifier(value: &str, max: usize) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn entry_key(entry: &PricingEntry) -> String {
-    format!(
-        "{}\0{}\0{}\0{}",
-        entry.harness, entry.provider, entry.model, entry.method
+fn entry_identity_key(entry: &PricingEntry) -> (String, String, String, String) {
+    (
+        entry.harness.clone(),
+        entry.provider.clone(),
+        entry.model.to_ascii_lowercase(),
+        entry.method.clone(),
     )
 }
 
@@ -864,9 +1180,12 @@ mod tests {
         let alias = price_receipt(&catalog, &receipt("gpt-5.6")).expect("documented alias");
 
         assert_eq!(exact.amount, alias.amount);
-        assert_eq!(exact.amount.baseline_microunits, 6_000_000);
+        // Пост-промо тариф gpt-5.6-sol с 2026-12-01: $5 input + $30 output (1M in + 100K out = $8.00).
+        assert_eq!(exact.amount.baseline_microunits, 8_000_000);
         assert_eq!(exact.classification, "public_estimate");
         assert!(exact.preliminary);
+        assert!(!exact.stale);
+        assert_eq!(exact.catalog_age_days, Some(0));
         assert!(exact.disclaimer.contains("not a provider invoice"));
     }
 
@@ -968,8 +1287,8 @@ mod tests {
         assert_eq!(
             opus_5_5.entry_version,
             "anthropic-claude-opus-5.5-standard-2026-09-26"
-        ); // 0.11.2
-        assert_eq!(opus_5_5.retrieved_at, "2026-11-05"); // 0.12.2: re-verified
+        );
+        assert_eq!(opus_5_5.retrieved_at, "2026-12-24");
         assert_eq!(
             opus_5_5.source_url,
             "https://platform.claude.com/docs/en/about-claude/pricing"
@@ -982,14 +1301,14 @@ mod tests {
         assert_eq!(opus_5.savings_microunits, 5_000_000); // 0.11.2
     }
 
-    // 0.11.2: documented dated API IDs and legacy names resolve to their pricing rows.
+    // Документированные API ID и алиасы разрешаются в активные записи; выведенные модели отклоняются.
     #[test]
     fn documented_api_ids_resolve_to_current_rows() {
-        let catalog = builtin_pricing_catalog().expect("catalog"); // 0.11.2
+        let catalog = builtin_pricing_catalog().expect("catalog");
         let entry = |harness, provider, model, method| {
             find_entry(&catalog, harness, provider, model, method, None)
-                .map(|entry| entry.version.clone())
-        }; // 0.11.2
+                .map(|matched| matched.entry.version.clone())
+        };
         assert_eq!(
             entry(
                 "claude_code",
@@ -999,24 +1318,35 @@ mod tests {
             )
             .expect("dated Haiku 4.5 ID"),
             entry("claude_code", "anthropic", "claude-haiku-4-5", "standard").expect("Haiku 4.5")
-        ); // 0.11.2
+        );
         for model in [
             "claude-sonnet-5",
             "claude-fable-5-1",
             "claude-opus-4-8",
             "claude-opus-4-5-20251101",
-            "claude-sonnet-4-5-20250929",
         ] {
             assert!(
                 entry("claude_code", "anthropic", model, "standard").is_ok(),
                 "{model}"
-            ); // 0.11.2
+            );
         }
+        // Claude Sonnet 4.5 выведена из эксплуатации 2026-11-30 и должна закрываться с ошибкой.
+        assert!(
+            entry(
+                "claude_code",
+                "anthropic",
+                "claude-sonnet-4-5-20250929",
+                "standard"
+            )
+            .expect_err("retired Sonnet 4.5")
+            .to_string()
+            .contains("expired on 2026-11-30")
+        );
         assert_eq!(
             entry("openai_compatible", "deepseek", "deepseek-v4-flash", "peak")
                 .expect("legacy DeepSeek Flash name"),
             "deepseek-flash-peak-2026-09-26"
-        ); // 0.11.2: legacy name is billed at the V4.1 Flash price
+        );
     }
 
     #[test]
@@ -1057,7 +1387,8 @@ mod tests {
                 .price_table_identity
                 .contains("customer-contract-2026-v1")
         );
-        assert_eq!(estimate.amount.baseline_microunits, 2_000_001);
+        // 1M input по 1 microunit + 100K output по $30/1M = 3_000_001 microunits.
+        assert_eq!(estimate.amount.baseline_microunits, 3_000_001);
     }
 
     #[test]
@@ -1160,7 +1491,7 @@ mod tests {
                 .expect("short tier")
                 .amount
                 .baseline_microunits,
-            6_000_000
+            8_000_000
         );
         short.request_input_tokens = Some(272_001);
         assert!(price_receipt(&catalog, &short).is_err());
@@ -1172,7 +1503,7 @@ mod tests {
                 .expect("long tier")
                 .amount
                 .baseline_microunits,
-            11_000_000
+            14_500_000
         );
     }
 
@@ -1209,7 +1540,7 @@ mod tests {
                 .expect("OpenAI generic cache write")
                 .amount
                 .baseline_microunits,
-            5_000_000
+            6_250_000
         );
 
         openai.baseline.cache_write_tokens = 0;
@@ -1290,7 +1621,12 @@ mod tests {
     #[test]
     fn expired_promotional_price_fails_closed() {
         let mut catalog = builtin_pricing_catalog().expect("catalog");
-        catalog.entries[0].valid_until = Some("2020-01-01".into());
+        // Оставляем только истёкшую запись для модели, чтобы проверить отказ без преемника.
+        catalog.entries.retain(|entry| entry.model != "gpt-5.6-sol");
+        let mut expired = builtin_pricing_catalog().expect("catalog").entries[0].clone();
+        expired.effective_at = "2019-01-01".into();
+        expired.valid_until = Some("2020-01-01".into());
+        catalog.entries.insert(0, expired);
 
         let error = price_receipt(&catalog, &receipt("gpt-5.6-sol"))
             .expect_err("expired entry must not price usage");
@@ -1299,9 +1635,12 @@ mod tests {
     }
 
     #[test]
-    fn future_and_stale_prices_fail_closed() {
+    fn future_prices_fail_closed_and_stale_prices_degrade_gracefully() {
         let mut future = builtin_pricing_catalog().expect("catalog");
-        future.entries[0].effective_at = "2099-01-01".into();
+        future.entries.retain(|entry| entry.model != "gpt-5.6-sol");
+        let mut upcoming = builtin_pricing_catalog().expect("catalog").entries[0].clone();
+        upcoming.effective_at = "2099-01-01".into();
+        future.entries.insert(0, upcoming);
         assert!(
             price_receipt(&future, &receipt("gpt-5.6-sol"))
                 .expect_err("future price")
@@ -1309,15 +1648,15 @@ mod tests {
                 .contains("not effective")
         );
 
+        // Устаревший по max_age_days, но не истёкший по valid_until тариф оценивается мягко с stale=true.
         let mut stale = builtin_pricing_catalog().expect("catalog");
         stale.entries[0].retrieved_at = Some("2020-01-01".into());
         stale.entries[0].max_age_days = Some(1);
-        assert!(
-            price_receipt(&stale, &receipt("gpt-5.6-sol"))
-                .expect_err("stale price")
-                .to_string()
-                .contains("is stale")
-        );
+        let estimate = price_receipt(&stale, &receipt("gpt-5.6-sol"))
+            .expect("stale price must succeed gracefully");
+        assert!(estimate.stale);
+        assert!(estimate.catalog_age_days.is_some_and(|days| days > 1_000));
+        assert_eq!(estimate.amount.baseline_microunits, 8_000_000);
     }
 
     #[test]
@@ -1431,7 +1770,7 @@ mod tests {
         .expect("GPT-6.1 Sol long context");
         assert_eq!(gpt.savings_microunits, 4_000_000);
 
-        // Published for 2026-12-01 onward: not yet effective on the catalog's day.
+        // Устаревший дата-суффиксный метод gemini-4-argon выведен 2026-12-15; активен через gemini-4-carbon/standard_paid.
         assert!(
             estimate(
                 "gemini_cli",
@@ -1458,5 +1797,563 @@ mod tests {
                 "{model}"
             );
         }
+    }
+
+    // Проверка моделей и тарифов, верифицированных и добавленных в каталог 2026-12-24.
+    #[test]
+    fn catalog_2026_12_24_prices_verified_models_and_delegation_providers() {
+        let catalog = builtin_pricing_catalog().expect("catalog");
+        assert_eq!(catalog.max_age_days, Some(90));
+
+        let raw = |harness: &str,
+                   provider: &str,
+                   model: &str,
+                   method: &str,
+                   input: Option<u64>,
+                   basis: &str| {
+            price_avoided_input_tokens(
+                &catalog,
+                RawPublicEstimateRequest {
+                    harness,
+                    provider,
+                    model,
+                    method,
+                    request_input_tokens: input,
+                    basis,
+                    avoided_tokens: 1_000_000,
+                },
+            )
+        };
+
+        // OpenAI GPT-6.3/6.2 Astra, Sol, Cyber и раздельные TTL записи кэша 30m/12h.
+        assert_eq!(
+            raw(
+                "codex",
+                "openai",
+                "gpt-6.3-astra",
+                "standard_short_context_lte_272k",
+                Some(100_000),
+                "input"
+            )
+            .expect("gpt-6.3-astra short")
+            .savings_microunits,
+            8_000_000
+        );
+        assert_eq!(
+            raw(
+                "codex",
+                "openai",
+                "gpt-6.3-astra",
+                "standard_long_context_gt_272k",
+                Some(300_000),
+                "cache_read"
+            )
+            .expect("gpt-6.3-astra long cache_read")
+            .savings_microunits,
+            800_000
+        );
+        assert_eq!(
+            raw(
+                "codex",
+                "openai",
+                "gpt-6.2-sol",
+                "standard_short_context_lte_272k",
+                Some(50_000),
+                "input"
+            )
+            .expect("gpt-6.2-sol short")
+            .savings_microunits,
+            2_000_000
+        );
+        assert_eq!(
+            raw(
+                "codex",
+                "openai",
+                "gpt-6.2-cyber",
+                "standard_short_context_lte_272k",
+                Some(50_000),
+                "input"
+            )
+            .expect("gpt-6.2-cyber short")
+            .savings_microunits,
+            40_000_000
+        );
+        let astra_entry = find_entry(
+            &catalog,
+            "codex",
+            "openai",
+            "gpt-6.3-astra",
+            "standard_short_context_lte_272k",
+            Some(100_000),
+        )
+        .expect("gpt-6.3-astra entry")
+        .entry;
+        assert_eq!(
+            astra_entry.rates.cache_write_30m_microunits_per_million,
+            Some(10_000_000)
+        );
+        assert_eq!(
+            astra_entry.rates.cache_write_12h_microunits_per_million,
+            Some(20_000_000)
+        );
+
+        // Anthropic Opus/Sonnet 5.6, Fable/Mythos 5.2 и жизненный цикл 4.5.
+        assert_eq!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-opus-5-6",
+                "standard",
+                None,
+                "input"
+            )
+            .expect("Opus 5.6")
+            .savings_microunits,
+            4_000_000
+        );
+        assert_eq!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-sonnet-5.6",
+                "standard",
+                None,
+                "cache_read"
+            )
+            .expect("Sonnet 5.6 dotted alias")
+            .savings_microunits,
+            100_000
+        );
+        assert_eq!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-fable-5-2",
+                "standard",
+                None,
+                "input"
+            )
+            .expect("Fable 5.2")
+            .savings_microunits,
+            8_000_000
+        );
+        assert_eq!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-mythos-5-2",
+                "standard",
+                None,
+                "cache_read"
+            )
+            .expect("Mythos 5.2")
+            .savings_microunits,
+            200_000
+        );
+        assert!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-sonnet-4-5",
+                "standard",
+                None,
+                "input"
+            )
+            .is_err()
+        );
+        assert!(
+            raw(
+                "claude_code",
+                "anthropic",
+                "claude-opus-4-5",
+                "standard",
+                None,
+                "input"
+            )
+            .is_ok()
+        );
+
+        // Google Gemini 4 (включая автороутинг gemini-4-argon -> gemini-4-carbon) и 3.5 Flash-Lite.
+        assert_eq!(
+            raw(
+                "gemini_cli",
+                "google",
+                "gemini-4-argon",
+                "standard_paid",
+                None,
+                "input"
+            )
+            .expect("Argon alias on Carbon")
+            .savings_microunits,
+            4_000_000
+        );
+        assert_eq!(
+            raw(
+                "gemini_cli",
+                "google",
+                "gemini-4-neon",
+                "batch_paid",
+                None,
+                "input"
+            )
+            .expect("Neon batch")
+            .savings_microunits,
+            1_500_000
+        );
+        assert_eq!(
+            raw(
+                "gemini_cli",
+                "google",
+                "gemini-4-hydrogen",
+                "standard_paid",
+                None,
+                "cache_read"
+            )
+            .expect("Hydrogen cache_read")
+            .savings_microunits,
+            75_000
+        );
+        assert_eq!(
+            raw(
+                "gemini_cli",
+                "google",
+                "gemini-3.5-flash-lite",
+                "standard_paid",
+                None,
+                "input"
+            )
+            .expect("Flash-Lite")
+            .savings_microunits,
+            300_000
+        );
+
+        // DeepSeek: регистронезависимый поиск алиасов V4.1-Flash-1214 и deepseek-v4.1-flash.
+        for alias in [
+            "deepseek-v4.1-flash",
+            "DEEPSEEK-V4.1-FLASH",
+            "DeepSeek-V4.1-Flash-1214",
+            "deepseek-v4.1-flash-1214",
+        ] {
+            assert_eq!(
+                raw(
+                    "openai_compatible",
+                    "deepseek",
+                    alias,
+                    "peak",
+                    None,
+                    "input"
+                )
+                .expect("DeepSeek case-insensitive alias")
+                .savings_microunits,
+                300_000,
+                "{alias}"
+            );
+        }
+
+        // Alibaba / Qwen CNY и International USD.
+        let qwen4_cny = raw(
+            "openai_compatible",
+            "alibaba_model_studio",
+            "qwen4-max",
+            "global_standard",
+            None,
+            "input",
+        )
+        .expect("qwen4-max CNY");
+        assert_eq!(qwen4_cny.currency, "CNY");
+        assert_eq!(qwen4_cny.savings_microunits, 10_000_000);
+
+        let qwen4_usd = raw(
+            "openai_compatible",
+            "alibaba_model_studio",
+            "qwen4-max",
+            "international_standard",
+            None,
+            "input",
+        )
+        .expect("qwen4-max USD");
+        assert_eq!(qwen4_usd.currency, "USD");
+        assert_eq!(qwen4_usd.savings_microunits, 1_500_000);
+
+        assert_eq!(
+            raw(
+                "openai_compatible",
+                "alibaba_model_studio",
+                "qwen3.7-flash",
+                "international_standard_0_32k",
+                Some(16_000),
+                "input"
+            )
+            .expect("qwen3.7-flash USD 0..32k")
+            .savings_microunits,
+            30_000
+        );
+
+        // Mistral Magistral и провайдеры делегирования (Z.AI, Moonshot, MiniMax).
+        assert_eq!(
+            raw(
+                "openai_compatible",
+                "mistral",
+                "magistral-medium",
+                "standard_usd_non_regional",
+                None,
+                "input"
+            )
+            .expect("Magistral Medium")
+            .savings_microunits,
+            2_000_000
+        );
+        assert_eq!(
+            raw(
+                "openai_compatible",
+                "z_ai",
+                "glm-5.4",
+                "standard",
+                None,
+                "input"
+            )
+            .expect("GLM-5.4")
+            .savings_microunits,
+            1_400_000
+        );
+        assert_eq!(
+            raw(
+                "openai_compatible",
+                "moonshot",
+                "kimi-k3.1-pro",
+                "standard",
+                None,
+                "input"
+            )
+            .expect("Kimi K3.1 Pro")
+            .savings_microunits,
+            2_000_000
+        );
+        assert_eq!(
+            raw(
+                "openai_compatible",
+                "minimax",
+                "MiniMax-M4",
+                "standard",
+                None,
+                "cache_read"
+            )
+            .expect("MiniMax-M4 case-insensitive")
+            .savings_microunits,
+            50_000
+        );
+    }
+
+    // Автоматический переход непересекающихся окон дат для Gemini 3.8/3.7 Flash 2026-12-31 -> 2027-01-01.
+    #[test]
+    fn date_windowed_rows_transition_cleanly_across_promo_boundary() {
+        let catalog = builtin_pricing_catalog().expect("catalog");
+        let dec_31 = date_to_unix_days("2026-12-31").expect("valid date");
+        let jan_01 = date_to_unix_days("2027-01-01").expect("valid date");
+
+        for model in ["gemini-3.8-flash", "gemini-3.7-flash"] {
+            let promo_std = find_entry_at(
+                &catalog,
+                "gemini_cli",
+                "google",
+                model,
+                "standard_paid",
+                None,
+                dec_31,
+            )
+            .expect("promo standard on Dec 31");
+            assert_eq!(
+                promo_std.entry.rates.input_microunits_per_million,
+                Some(750_000)
+            );
+            assert!(!promo_std.stale);
+
+            let post_std = find_entry_at(
+                &catalog,
+                "gemini_cli",
+                "google",
+                model,
+                "standard_paid",
+                None,
+                jan_01,
+            )
+            .expect("post-promo standard on Jan 1");
+            assert_eq!(
+                post_std.entry.rates.input_microunits_per_million,
+                Some(1_500_000)
+            );
+            assert_eq!(
+                post_std.entry.rates.output_microunits_per_million,
+                Some(7_500_000)
+            );
+
+            let post_batch = find_entry_at(
+                &catalog,
+                "gemini_cli",
+                "google",
+                model,
+                "batch_paid",
+                None,
+                jan_01,
+            )
+            .expect("post-promo batch on Jan 1");
+            assert_eq!(
+                post_batch.entry.rates.input_microunits_per_million,
+                Some(750_000)
+            );
+            assert_eq!(
+                post_batch.entry.rates.output_microunits_per_million,
+                Some(3_750_000)
+            );
+        }
+    }
+
+    // Валидатор допускает строго непересекающиеся окна дат и отклоняет пересекающиеся.
+    #[test]
+    fn validator_accepts_disjoint_windows_and_rejects_overlaps() {
+        let builtin = builtin_pricing_catalog().expect("catalog");
+        let base = builtin.entries[0].clone();
+
+        let mut first = base.clone();
+        first.version = "test-model-window-1".into();
+        first.model = "test-windowed".into();
+        first.aliases = vec![];
+        first.effective_at = "2026-01-01".into();
+        first.valid_until = Some("2026-06-30".into());
+
+        let mut second = first.clone();
+        second.version = "test-model-window-2".into();
+        second.effective_at = "2026-07-01".into();
+        second.valid_until = None;
+
+        let valid = PricingCatalog {
+            schema_version: PRICING_CATALOG_SCHEMA_VERSION,
+            identity: "disjoint-windows-test".into(),
+            retrieved_at: "2026-12-24".into(),
+            max_age_days: Some(90),
+            entries: vec![first.clone(), second.clone()],
+        };
+        assert!(validate_catalog(&valid).is_ok());
+
+        // Пересечение на один граничный день 2026-06-30 должно отклоняться.
+        second.effective_at = "2026-06-30".into();
+        let overlapping = PricingCatalog {
+            entries: vec![first, second],
+            ..valid
+        };
+        assert!(matches!(
+            validate_catalog(&overlapping),
+            Err(BillingError::InvalidCatalog(_))
+        ));
+    }
+
+    // Проверка CatalogFreshness: свежесть, мягкое устаревание и скорые истечения сроков.
+    #[test]
+    fn catalog_freshness_reports_fresh_stale_and_upcoming_expirations() {
+        let catalog = builtin_pricing_catalog().expect("catalog");
+        let fresh = catalog.freshness();
+        assert!(!fresh.stale);
+        assert_eq!(fresh.age_days, Some(0));
+        assert!(fresh.active_entries > 0);
+        // На 2026-12-24 должны подсветиться промо Gemini 3.8 Flash (7 дней) и Claude Opus 4.5 (29 дней).
+        assert!(
+            fresh
+                .upcoming_expirations
+                .iter()
+                .any(|item| item.model == "gemini-3.8-flash" && item.days_remaining == 7)
+        );
+        assert!(
+            fresh
+                .upcoming_expirations
+                .iter()
+                .any(|item| item.model == "claude-opus-4-5" && item.days_remaining == 29)
+        );
+
+        let stale = catalog
+            .freshness_at("2027-06-01")
+            .expect("freshness at future date");
+        assert!(stale.stale);
+        assert_eq!(stale.age_days, Some(159));
+    }
+
+    // Слоистая загрузка каталога: встроенный < data_dir/pricing/catalog.json < user override.
+    #[test]
+    fn layered_catalog_loader_respects_priority_and_validates_json() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let data_dir = directory.path().join("data");
+        let local_path = PricingCatalog::local_updated_path(&data_dir);
+        std::fs::create_dir_all(local_path.parent().expect("parent")).expect("mkdir");
+
+        let mut local_entry = builtin_pricing_catalog().expect("builtin").entries[0].clone();
+        local_entry.rates.input_microunits_per_million = Some(4_500_000);
+        let local_catalog = PricingCatalog {
+            schema_version: PRICING_CATALOG_SCHEMA_VERSION,
+            identity: "downloaded-catalog-2026-12-25".into(),
+            retrieved_at: "2026-12-25".into(),
+            max_age_days: Some(90),
+            entries: vec![local_entry.clone()],
+        };
+        let local_json = serde_json::to_string(&local_catalog).expect("json");
+        assert!(PricingCatalog::validate_json(&local_json).is_ok());
+        std::fs::write(&local_path, &local_json).expect("write local catalog");
+
+        let from_local = PricingCatalog::load_layered(&data_dir, None).expect("layered local");
+        assert_eq!(
+            price_avoided_input_tokens(
+                &from_local,
+                RawPublicEstimateRequest {
+                    harness: "codex",
+                    provider: "openai",
+                    model: "gpt-5.6-sol",
+                    method: "standard_short_context_lte_272k",
+                    request_input_tokens: Some(100_000),
+                    basis: "input",
+                    avoided_tokens: 1_000_000,
+                }
+            )
+            .expect("local layer rate")
+            .savings_microunits,
+            4_500_000
+        );
+
+        // Пользовательский override имеет приоритет выше локально загруженного каталога.
+        let override_path = directory.path().join("user-override.json");
+        let mut user_entry = local_entry;
+        user_entry.rates.input_microunits_per_million = Some(3_250_000);
+        let user_catalog = PricingCatalog {
+            identity: "user-override-v1".into(),
+            entries: vec![user_entry],
+            ..local_catalog
+        };
+        std::fs::write(
+            &override_path,
+            serde_json::to_vec(&user_catalog).expect("user json"),
+        )
+        .expect("write user override");
+
+        let from_override = PricingCatalog::load_layered(&data_dir, Some(&override_path))
+            .expect("layered override");
+        assert_eq!(
+            price_avoided_input_tokens(
+                &from_override,
+                RawPublicEstimateRequest {
+                    harness: "codex",
+                    provider: "openai",
+                    model: "gpt-5.6-sol",
+                    method: "standard_short_context_lte_272k",
+                    request_input_tokens: Some(100_000),
+                    basis: "input",
+                    avoided_tokens: 1_000_000,
+                }
+            )
+            .expect("user override rate")
+            .savings_microunits,
+            3_250_000
+        );
+
+        // Повреждённый локальный каталог безопасно игнорируется с откатом к встроенному.
+        std::fs::write(&local_path, "{corrupt json").expect("write corrupt");
+        let fallback = PricingCatalog::load_layered(&data_dir, None).expect("fallback builtin");
+        assert_eq!(fallback.identity, BUILTIN_PRICING_CATALOG_IDENTITY);
     }
 }

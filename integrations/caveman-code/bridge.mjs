@@ -621,7 +621,8 @@ async function readBoundedResponse(response, route) {
   if (declaredLength !== null) {
     const parsedLength = Number(declaredLength);
     if (Number.isFinite(parsedLength) && parsedLength > MAX_HZR_RESPONSE_BYTES) {
-      await response.body?.cancel("HZR response exceeds the managed bridge limit");
+      // Гасим возможный отказ при отмене тела ответа, чтобы не скрыть ошибку превышения лимита.
+      await response.body?.cancel("HZR response exceeds the managed bridge limit").catch(() => {});
       throw new Error(`HZR ${route} response exceeded ${MAX_HZR_RESPONSE_BYTES} bytes`);
     }
   }
@@ -636,7 +637,7 @@ async function readBoundedResponse(response, route) {
       if (done) break;
       received += value.byteLength;
       if (received > MAX_HZR_RESPONSE_BYTES) {
-        await reader.cancel("HZR response exceeds the managed bridge limit");
+        await reader.cancel("HZR response exceeds the managed bridge limit").catch(() => {});
         throw new Error(`HZR ${route} response exceeded ${MAX_HZR_RESPONSE_BYTES} bytes`);
       }
       chunks.push(value);
@@ -750,7 +751,10 @@ export function createActivityLog() {
         }
         if ((call.tool === "hzr_read" || call.tool === "hzr_search" || call.tool === "hzr_context")
             && !event.isError) {
-          examined.add(`${call.tool}:${JSON.stringify(call.args).slice(0, 200)}`);
+          // Ограничиваем множество просмотренных вызовов на длинных многоходовых сессиях.
+          if (examined.size < 1000) {
+            examined.add(`${call.tool}:${JSON.stringify(call.args).slice(0, 200)}`);
+          }
         }
         if (call.tool === "hzr_exec" && typeof call.args.command === "string") {
           const status = event.isError ? "error" : (text.split("\n", 1)[0].split(" · ")[0] || "unknown");
@@ -760,6 +764,8 @@ export function createActivityLog() {
             previous.count += 1;
           } else {
             commands.push({ command: call.args.command.slice(0, 300), status, count: 1 });
+            // Храним ограниченный хвост истории команд, чтобы избежать роста памяти.
+            if (commands.length > 200) commands.splice(0, commands.length - 200);
           }
           lastOutput = text.slice(-1500);
         }
@@ -1364,14 +1370,59 @@ async function recordUsage(
   }
 }
 
-const WORKER_ENDPOINTS = Object.freeze({
-  "opencode-go": "https://opencode.ai/zen/go/v1",
+// Канонические нередиректящие базовые URL поддерживаемых пресетов делегирования.
+export const WORKER_ENDPOINTS = Object.freeze({
+  "opencode-go": "https://opencode.ai/inference/go/openai/v1",
+  opencode: "https://opencode.ai/inference/openai/v1",
   openrouter: "https://openrouter.ai/api/v1",
   deepseek: "https://api.deepseek.com",
 });
 
-// This process owns one worker. Redirects must never forward its credential
-// to a different endpoint, even if an SDK changes its default redirect policy.
+// Дефолтные и допустимые границы окна контекста и лимита токенов ответа воркера.
+const DEFAULT_WORKER_CONTEXT_WINDOW = 131_072;
+const MIN_WORKER_CONTEXT_WINDOW = 8_192;
+const MAX_WORKER_CONTEXT_WINDOW = 2_000_000;
+const DEFAULT_WORKER_MAX_TOKENS = 16_384;
+const MIN_WORKER_MAX_TOKENS = 1_024;
+const MAX_WORKER_MAX_TOKENS = 128_000;
+
+function parseBoundedEnvInteger(env, name, fallback, min, max) {
+  const raw = env?.[name];
+  if (raw === undefined || raw === "") return fallback;
+  const trimmed = String(raw).trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${name}: expected an integer between ${min} and ${max}`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`Invalid ${name}: integer overflow`);
+  }
+  return Math.min(max, Math.max(min, parsed));
+}
+
+// Вычисляет окно контекста и максимальный размер ответа воркера с учётом переопределений окружения.
+export function resolveWorkerLimits(env = process.env) {
+  const contextWindow = parseBoundedEnvInteger(
+    env,
+    "HZR_DELEGATION_CONTEXT_WINDOW",
+    DEFAULT_WORKER_CONTEXT_WINDOW,
+    MIN_WORKER_CONTEXT_WINDOW,
+    MAX_WORKER_CONTEXT_WINDOW,
+  );
+  const requestedMaxTokens = parseBoundedEnvInteger(
+    env,
+    "HZR_DELEGATION_MAX_TOKENS",
+    DEFAULT_WORKER_MAX_TOKENS,
+    MIN_WORKER_MAX_TOKENS,
+    MAX_WORKER_MAX_TOKENS,
+  );
+  // Лимит генерации не может превышать доступное окно контекста воркера.
+  const maxTokens = Math.min(requestedMaxTokens, contextWindow);
+  return { contextWindow, maxTokens };
+}
+
+// Процесс обслуживает одного воркера; запрещаем любые редиректы на origin провайдера,
+// чтобы учётные данные никогда не пересылались на другой узел или путь.
 export function workerFetch(fetchImpl, endpoint) {
   const origin = new URL(endpoint).origin;
   return (input, init) => {
@@ -1380,7 +1431,12 @@ export function workerFetch(fetchImpl, endpoint) {
   };
 }
 
-export async function createWorkerOptions(worker, sessionId = randomUUID(), version = "1") {
+export async function createWorkerOptions(
+  worker,
+  sessionId = randomUUID(),
+  version = "1",
+  env = process.env,
+) {
   if (!worker) return {};
   if (!Object.hasOwn(WORKER_ENDPOINTS, worker.provider)
       || typeof worker.model !== "string"
@@ -1389,6 +1445,7 @@ export async function createWorkerOptions(worker, sessionId = randomUUID(), vers
       || !worker.credential_file.startsWith("/") && !/^[A-Za-z]:[\\\\/]/.test(worker.credential_file)) {
     throw new Error("Invalid explicit worker selection");
   }
+  const { contextWindow, maxTokens } = resolveWorkerLimits(env);
   const handle = await open(worker.credential_file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   let key;
   try {
@@ -1407,18 +1464,17 @@ export async function createWorkerOptions(worker, sessionId = randomUUID(), vers
   const authStorage = AuthStorage.inMemory();
   authStorage.setRuntimeApiKey(worker.provider, key);
   const modelRegistry = ModelRegistry.inMemory(authStorage);
-  // No config expressions, shell credential resolvers, disk model catalogs or
-  // ambient provider selection are involved in this explicit route.
+  // Регистрируем только явно выбранного провайдера и модель без чтения внешних каталогов.
   modelRegistry.registerProvider(worker.provider, {
     baseUrl: WORKER_ENDPOINTS[worker.provider],
-    apiKey: "runtime-only", // SDK requires a descriptor; AuthStorage runtime override owns the actual key.
+    apiKey: "runtime-only",
     api: "openai-completions",
     headers: { "User-Agent": `hzr-managed-agent/${version}`,
       ...(worker.provider === "opencode-go" ? { "x-opencode-session": sessionId } : {}) },
     models: [{
       id: worker.model, name: worker.model, reasoning: true, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 65536, maxTokens: 8192,
+      contextWindow, maxTokens,
       compat: { supportsStore: false, supportsDeveloperRole: false,
         supportsReasoningEffort: false, maxTokensField: "max_tokens" },
     }],
@@ -1532,20 +1588,40 @@ export async function prepareManagedRuntime({
 async function run() {
   const input = await new Promise((resolveInput, rejectInput) => {
     let buffer = "";
-    let rejected = false;
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => {
-      if (rejected) return;
+    let settled = false;
+    // Снимаем обработчики stdin сразу после завершения чтения, чтобы не оставлять висячие ссылки.
+    const cleanup = () => {
+      process.stdin.off("data", onData);
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+    };
+    const onData = (chunk) => {
+      if (settled) return;
       if (buffer.length + chunk.length > 4 * 1024 * 1024) {
-        rejected = true;
+        settled = true;
+        cleanup();
         rejectInput(new Error("bridge request is too large"));
         process.stdin.destroy();
         return;
       }
       buffer += chunk;
-    });
-    process.stdin.on("end", () => resolveInput(buffer));
-    process.stdin.on("error", rejectInput);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveInput(buffer);
+    };
+    const onError = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectInput(error);
+    };
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", onData);
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onError);
   });
   const line = input.split(/\r?\n/, 1)[0];
   const request = readRequest(line);
@@ -1639,8 +1715,9 @@ async function run() {
           );
         } catch (error) {
           invariantFailure = error instanceof Error ? error : new Error(String(error));
+          // Безопасно подавляем возможный асинхронный отказ abort(), чтобы не породить unhandledRejection.
           try {
-            session.abort();
+            Promise.resolve(session.abort()).catch(() => {});
           } catch {}
         }
       }
@@ -1724,28 +1801,38 @@ async function run() {
       unsubscribe?.();
     } catch {}
     try {
-      session?.dispose();
+      // Дожидаемся асинхронного освобождения ресурсов сессии без необработанных отказов.
+      await Promise.resolve(session?.dispose()).catch(() => {});
     } catch {}
   }
-  if (primaryError !== null) {
-    emit("error", {
-      message: primaryError.message,
-      activity: activity.summary(), // 0.10.1: what the worker did before it failed
+  try {
+    if (primaryError !== null) {
+      emit("error", {
+        message: primaryError.message,
+        activity: activity.summary(),
+        usage_recorded: usage.recorded,
+        usage_warning: usage.warning,
+      });
+      return false;
+    }
+    emit("result", {
+      ...result,
+      status: runStatus,
+      activity: activity.summary(),
+      duration_ms: Math.round(performance.now() - startedAt),
+      preflight_warnings: preflightWarnings,
       usage_recorded: usage.recorded,
       usage_warning: usage.warning,
     });
-    return false;
+    return true;
+  } finally {
+    // Гарантированно останавливаем таймер heartbeat и очищаем секрет воркера из памяти.
+    try {
+      delegationProgress?.close();
+    } catch {}
+    delegationProgress = null;
+    workerSecret = "";
   }
-  emit("result", {
-    ...result,
-    status: runStatus, // 0.10.1
-    activity: activity.summary(), // 0.10.1
-    duration_ms: Math.round(performance.now() - startedAt),
-    preflight_warnings: preflightWarnings,
-    usage_recorded: usage.recorded,
-    usage_warning: usage.warning,
-  });
-  return true;
 }
 
 function exitWithFailure() {

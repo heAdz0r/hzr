@@ -7,7 +7,9 @@ import { createDelegationProgress } from "./delegation-progress.mjs";
 import { chmod, symlink } from "node:fs/promises";
 
 import {
+  WORKER_ENDPOINTS,
   createWorkerOptions,
+  resolveWorkerLimits,
   workerFetch,
   formatPrefetchedContext,
   isDirectExecution,
@@ -42,11 +44,65 @@ const BRIDGE_MANIFEST = JSON.parse(
 
 test("worker provider redirects fail closed without changing local daemon transport", async () => {
   const seen = [];
-  const fetch = workerFetch(async (input, init) => { seen.push({ input, init }); }, "https://opencode.ai/zen/go/v1");
-  await fetch("https://opencode.ai/zen/go/v1/chat/completions", { redirect: "follow", method: "POST" });
+  const fetch = workerFetch(
+    async (input, init) => { seen.push({ input, init }); },
+    WORKER_ENDPOINTS["opencode-go"],
+  );
+  await fetch("https://opencode.ai/inference/go/openai/v1/chat/completions", { redirect: "follow", method: "POST" });
+  await fetch("https://opencode.ai/inference/openai/v1/chat/completions", { redirect: "follow", method: "POST" });
   await fetch("http://127.0.0.1:1234/v1/health", { method: "GET" });
   assert.equal(seen[0].init.redirect, "error");
-  assert.equal(seen[1].init.redirect, undefined);
+  assert.equal(seen[1].init.redirect, "error");
+  assert.equal(seen[2].init.redirect, undefined);
+});
+
+test("worker endpoints use canonical non-redirecting OpenCode Console/Go URLs and updated defaults", async (t) => {
+  assert.equal(WORKER_ENDPOINTS["opencode-go"], "https://opencode.ai/inference/go/openai/v1");
+  assert.equal(WORKER_ENDPOINTS.opencode, "https://opencode.ai/inference/openai/v1");
+  assert.equal(WORKER_ENDPOINTS.openrouter, "https://openrouter.ai/api/v1");
+  assert.equal(WORKER_ENDPOINTS.deepseek, "https://api.deepseek.com");
+
+  // Проверяем повышенные значения по умолчанию и границы переопределений окружения.
+  assert.deepEqual(resolveWorkerLimits({}), { contextWindow: 131_072, maxTokens: 16_384 });
+  assert.deepEqual(
+    resolveWorkerLimits({
+      HZR_DELEGATION_CONTEXT_WINDOW: "262144",
+      HZR_DELEGATION_MAX_TOKENS: "32768",
+    }),
+    { contextWindow: 262_144, maxTokens: 32_768 },
+  );
+  assert.deepEqual(
+    resolveWorkerLimits({
+      HZR_DELEGATION_CONTEXT_WINDOW: "99999999",
+      HZR_DELEGATION_MAX_TOKENS: "99999999",
+    }),
+    { contextWindow: 2_000_000, maxTokens: 128_000 },
+  );
+  assert.deepEqual(
+    resolveWorkerLimits({
+      HZR_DELEGATION_CONTEXT_WINDOW: "100",
+      HZR_DELEGATION_MAX_TOKENS: "65536",
+    }),
+    { contextWindow: 8_192, maxTokens: 8_192 },
+  );
+  assert.throws(
+    () => resolveWorkerLimits({ HZR_DELEGATION_CONTEXT_WINDOW: "invalid" }),
+    /Invalid HZR_DELEGATION_CONTEXT_WINDOW/,
+  );
+
+  const root = await mkdtemp(join(tmpdir(), "hzr-worker-limits-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const credential = join(root, "worker.secret");
+  await writeFile(credential, "fixture-key-never-a-real-secret", { mode: 0o600 });
+  const options = await createWorkerOptions(
+    { provider: "opencode", model: "kimi-k3", credential_file: credential },
+    "stable-session",
+    BRIDGE_MANIFEST.version,
+    { HZR_DELEGATION_CONTEXT_WINDOW: "200000", HZR_DELEGATION_MAX_TOKENS: "24576" },
+  );
+  assert.equal(options.model.contextWindow, 200_000);
+  assert.equal(options.model.maxTokens, 24_576);
+  assert.equal(options.model.baseUrl, "https://opencode.ai/inference/openai/v1");
 });
 
 test("explicit worker uses only selected provider and private in-memory credential", async (t) => {
@@ -54,10 +110,13 @@ test("explicit worker uses only selected provider and private in-memory credenti
   t.after(() => rm(root, { recursive: true, force: true }));
   const credential = join(root, "worker.secret");
   await writeFile(credential, "fixture-key-never-a-real-secret", { mode: 0o600 });
-  for (const provider of ["opencode-go", "openrouter", "deepseek"]) {
-    const options = await createWorkerOptions({ provider, model: "chosen-model", credential_file: credential }, "stable-session", BRIDGE_MANIFEST.version);
+  for (const provider of ["opencode-go", "opencode", "openrouter", "deepseek"]) {
+    const options = await createWorkerOptions({ provider, model: "chosen-model", credential_file: credential }, "stable-session", BRIDGE_MANIFEST.version, {});
     assert.equal(options.model.provider, provider);
     assert.equal(options.model.id, "chosen-model");
+    assert.equal(options.model.contextWindow, 131_072);
+    assert.equal(options.model.maxTokens, 16_384);
+    assert.equal(options.model.baseUrl, WORKER_ENDPOINTS[provider]);
     assert.equal((await options.modelRegistry.getApiKeyAndHeaders(options.model)).apiKey, "fixture-key-never-a-real-secret");
     assert.equal(options.authStorage.getAll()[provider], undefined);
     const auth = await options.modelRegistry.getApiKeyAndHeaders(options.model);

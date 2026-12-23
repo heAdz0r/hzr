@@ -12,7 +12,7 @@ pub enum SettingsCommand {
     /// Inspect or update delegation; omitted fields keep their values
     Delegation {
         /// Provider preset; changing it selects its default model unless --model is supplied
-        #[arg(long, value_parser = ["opencode-go", "openrouter", "deepseek"])]
+        #[arg(long, value_parser = ["opencode-go", "opencode", "openrouter", "deepseek"])]
         provider: Option<String>,
         /// Exact provider model ID; never changes the parent model
         #[arg(long)]
@@ -29,7 +29,7 @@ pub enum SettingsCommand {
     },
     /// Store your provider key privately; never accepts a key in argv
     Login {
-        #[arg(long, value_parser = ["opencode-go", "openrouter", "deepseek"])]
+        #[arg(long, value_parser = ["opencode-go", "opencode", "openrouter", "deepseek"])]
         provider: String,
         /// Import an existing private regular file instead of a hidden terminal prompt
         #[arg(long)]
@@ -192,6 +192,16 @@ fn lock_settings_update(path: &Path) -> Result<FileLock> {
     Ok(FileLock(lock))
 }
 
+/// Возвращает модель делегирования по умолчанию для пресета провайдера.
+fn default_model_for_provider(provider: &str) -> &'static str {
+    match provider {
+        "openrouter" => "deepseek/deepseek-v4.1-flash",
+        "deepseek" => "deepseek-flash",
+        "opencode" => "kimi-k3",
+        _ => "deepseek-v4.1-flash",
+    }
+}
+
 pub fn execute(
     mut config: Config,
     path: &Path,
@@ -223,12 +233,8 @@ pub fn execute(
             }
             if let Some(provider) = provider {
                 if provider != config.delegation.provider && model.is_none() {
-                    config.delegation.model = match provider.as_str() {
-                        "openrouter" => "deepseek/deepseek-v4.1-flash",
-                        "deepseek" => "deepseek-flash",
-                        _ => "deepseek-v4.1-flash",
-                    }
-                    .into();
+                    // Выбор модели по умолчанию для выбранного пресета провайдера.
+                    config.delegation.model = default_model_for_provider(provider.as_str()).into();
                 }
                 config.delegation.provider = provider;
             }
@@ -386,5 +392,53 @@ mod tests {
         assert!(save_key(&link, "replacement").is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("test fixture");
         assert!(private_regular_key(&path).is_err());
+    }
+
+    #[test]
+    fn settings_cli_accepts_opencode_console_preset_and_default_model() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            command: SettingsCommand,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "hzr",
+            "delegation",
+            "--provider",
+            "opencode",
+            "--enabled",
+            "true",
+        ])
+        .expect("opencode preset must be accepted by CLI parser");
+        match parsed.command {
+            SettingsCommand::Delegation {
+                provider, enabled, ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("opencode"));
+                assert_eq!(enabled, Some(true));
+            }
+            SettingsCommand::Login { .. } => unreachable!("expected Delegation variant"),
+        }
+
+        let login = Wrapper::try_parse_from(["hzr", "login", "--provider", "opencode"])
+            .expect("opencode login preset must be accepted by CLI parser");
+        match login.command {
+            SettingsCommand::Login { provider, .. } => assert_eq!(provider, "opencode"),
+            SettingsCommand::Delegation { .. } => unreachable!("expected Login variant"),
+        }
+
+        assert_eq!(default_model_for_provider("opencode"), "kimi-k3");
+        assert_eq!(
+            default_model_for_provider("opencode-go"),
+            "deepseek-v4.1-flash"
+        );
+        assert_eq!(
+            default_model_for_provider("openrouter"),
+            "deepseek/deepseek-v4.1-flash"
+        );
+        assert_eq!(default_model_for_provider("deepseek"), "deepseek-flash");
     }
 }
