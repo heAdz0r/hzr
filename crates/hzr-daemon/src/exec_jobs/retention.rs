@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use super::{
     ExecJobState, ExecJobs, JobRecord, MAX_RECORD_BYTES, MAX_RECORDS, MAX_STORE_BYTES, UsageCache,
-    dir_mtime,
+    dir_stamp,
 };
 use crate::approval::ApprovalStore;
 use crate::error::ApiError;
@@ -43,7 +43,7 @@ impl ExecJobs {
         let usage = self.usage()?;
         cache.bytes = usage.bytes;
         cache.record_count = usage.records.len();
-        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.dir_stamp = dir_stamp(&self.directory);
         cache.valid = true;
         Ok(())
     }
@@ -70,7 +70,7 @@ impl ExecJobs {
         let mut cache = self.lock_cache();
         if cache.valid {
             cache.bytes = cache.bytes.saturating_add(output_bytes);
-            cache.dir_mtime = dir_mtime(&self.directory);
+            cache.dir_stamp = dir_stamp(&self.directory);
         }
     }
 
@@ -116,11 +116,11 @@ impl ExecJobs {
         // Резервируем худший размер записи на каждую активную задачу под 128 МиБ квотой.
         let reserved = (active_count as u64 + 1).saturating_mul(MAX_RECORD_BYTES);
         let mut cache = self.lock_cache();
-        let current_mtime = dir_mtime(&self.directory);
+        let current_stamp = dir_stamp(&self.directory);
         // Быстрый путь O(1): каталог не менялся извне и кэш подтверждает наличие квоты.
         if cache.valid
-            && cache.dir_mtime.is_some()
-            && cache.dir_mtime == current_mtime
+            && cache.dir_stamp.is_some()
+            && cache.dir_stamp == current_stamp
             && cache.fits(reserved)
         {
             return Ok(());
@@ -130,7 +130,7 @@ impl ExecJobs {
             .map_err(|error| ApiError::internal(error.to_string()))?;
         cache.bytes = usage.bytes;
         cache.record_count = usage.records.len();
-        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.dir_stamp = dir_stamp(&self.directory);
         cache.valid = true;
         if usage.fits(reserved) {
             return Ok(());
@@ -191,7 +191,7 @@ impl ExecJobs {
                     .map_err(|error| ApiError::internal(error.to_string()))?;
                 cache.bytes = refreshed.bytes;
                 cache.record_count = refreshed.records.len();
-                cache.dir_mtime = dir_mtime(&self.directory);
+                cache.dir_stamp = dir_stamp(&self.directory);
                 if byte_pressure && refreshed.fits(reserved) {
                     break;
                 }
@@ -211,7 +211,7 @@ impl ExecJobs {
             .map_err(|error| ApiError::internal(error.to_string()))?;
         cache.bytes = final_usage.bytes;
         cache.record_count = final_usage.records.len();
-        cache.dir_mtime = dir_mtime(&self.directory);
+        cache.dir_stamp = dir_stamp(&self.directory);
         cache.valid = true;
         if !final_usage.fits(reserved) {
             return Err(ApiError::service(
@@ -300,12 +300,12 @@ impl ExecJobs {
                         .map_err(|error| ApiError::internal(error.to_string()))?;
                     cache.bytes = refreshed.bytes;
                     cache.record_count = refreshed.records.len();
-                    cache.dir_mtime = dir_mtime(&self.directory);
+                    cache.dir_stamp = dir_stamp(&self.directory);
                     cache.valid = true;
                 } else {
                     cache.bytes = usage.bytes;
                     cache.record_count = usage.records.len();
-                    cache.dir_mtime = dir_mtime(&self.directory);
+                    cache.dir_stamp = dir_stamp(&self.directory);
                     cache.valid = true;
                 }
                 batch_len

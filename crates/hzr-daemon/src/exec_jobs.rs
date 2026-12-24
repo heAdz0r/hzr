@@ -37,12 +37,27 @@ const RUNNING_MARKERS_FLAG: &str = "running-markers-v1";
 /// Верхняя граница размера JSON-файла в состоянии `running` (без `outcome` и `error`).
 const MAX_LEGACY_RUNNING_JSON_BYTES: u64 = 8 * 1024;
 
+/// Снимок метаданных каталога для O(1)-детектирования любых внешних изменений
+/// (включая `nlink` и `ctime`, устойчивый к грубой гранулярности `mtime` на Linux `ext4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DirStamp {
+    modified: SystemTime,
+    #[cfg(unix)]
+    nlink: u64,
+    #[cfg(unix)]
+    size: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
 /// Кэш объёма хранилища `exec-jobs` в памяти для O(1)-проверки квоты на каждом `hzr exec run`.
 #[derive(Default)]
 pub(super) struct UsageCache {
     pub(super) bytes: u64,
     pub(super) record_count: usize,
-    pub(super) dir_mtime: Option<SystemTime>,
+    pub(super) dir_stamp: Option<DirStamp>,
     pub(super) valid: bool,
 }
 
@@ -251,6 +266,7 @@ impl ExecJobs {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
+        let before_stamp = dir_stamp(&self.directory);
         let mut temporary = NamedTempFile::new_in(&self.directory)?;
         temporary.write_all(&bytes)?;
         temporary.write_all(b"\n")?;
@@ -265,14 +281,19 @@ impl ExecJobs {
         #[cfg(unix)]
         fs::File::open(&self.directory)?.sync_all()?;
         if cache.valid {
-            if old_len.is_none() {
-                cache.record_count = cache.record_count.saturating_add(1);
+            if cache.dir_stamp.is_some() && cache.dir_stamp == before_stamp {
+                if old_len.is_none() {
+                    cache.record_count = cache.record_count.saturating_add(1);
+                }
+                cache.bytes = cache
+                    .bytes
+                    .saturating_sub(old_len.unwrap_or(0))
+                    .saturating_add(new_len);
+                cache.dir_stamp = dir_stamp(&self.directory);
+            } else {
+                // Если каталог менялся извне до записи, сбрасываем кэш до следующего пересканирования.
+                cache.valid = false;
             }
-            cache.bytes = cache
-                .bytes
-                .saturating_sub(old_len.unwrap_or(0))
-                .saturating_add(new_len);
-            cache.dir_mtime = dir_mtime(&self.directory);
         }
         Ok(())
     }
@@ -568,11 +589,25 @@ pub(crate) async fn cancel(
     .await
 }
 
-/// Читает `mtime` каталога для быстрой O(1)-проверки отсутствия внешних изменений.
-pub(super) fn dir_mtime(directory: &Path) -> Option<SystemTime> {
-    fs::symlink_metadata(directory)
-        .ok()
-        .and_then(|metadata| metadata.modified().ok())
+/// Читает `DirStamp` каталога для быстрой O(1)-проверки отсутствия внешних изменений.
+pub(super) fn dir_stamp(directory: &Path) -> Option<DirStamp> {
+    let metadata = fs::symlink_metadata(directory).ok()?;
+    let modified = metadata.modified().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DirStamp {
+            modified,
+            nlink: metadata.nlink(),
+            size: metadata.size(),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DirStamp { modified })
+    }
 }
 
 /// Быстро проверяет, содержит ли небольшой legacy JSON-файл маркер `"state":"running"`.
