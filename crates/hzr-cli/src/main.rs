@@ -46,8 +46,9 @@ use fs2::FileExt;
 use hzr_agent::{BearerToken, HzrApi, ManagedAgent, ManagedAgentConfig};
 use hzr_core::{
     Config, ConfigPaths, InstructionScope, Ledger, PricingEntry, ProviderEconomicReceipt,
-    ambient_session_id, discover_legacy_rtk_history, inspect_legacy_efficiency,
-    load_pricing_catalog, read_bounded_regular_file,
+    ambient_session_id, catalog_freshness, discover_legacy_rtk_history, inspect_legacy_efficiency,
+    load_pricing_catalog_layered, local_updated_catalog_path, read_bounded_regular_file,
+    validate_catalog_json,
 };
 use hzr_index::{
     Deadlines, GrepAi, IndexPlacement, InitOptions, InitOutcome, Workspace, WorkspaceRegistration,
@@ -544,6 +545,16 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 None
             };
+            // 0.13.0: `--fix` также нормализует и сжимает `hzr.sqlite` (миграция `project_scopes`
+            // + WAL checkpoint + VACUUM), освобождая накопленный на диске объём.
+            if fix && !dry_run {
+                let ledger_path = config.data_dir.join("ledger/hzr.sqlite");
+                if ledger_path.is_file() {
+                    if let Ok(ledger) = hzr_core::Ledger::open(&ledger_path) {
+                        let _ = ledger.compact();
+                    }
+                }
+            }
             // 0.10.1: `--fix` refreshes stale managed instruction blocks itself instead of
             // telling the operator to run `hzr init --if-needed` (the same reconcile SessionStart
             // applies; idempotent, backed up, CAS-committed).
@@ -2013,10 +2024,60 @@ fn print_adoption(report: &adoption::AdoptionReport, json: bool) -> Result<ExitC
 }
 
 async fn execute_index(config: &Config, command: IndexCommand, json: bool) -> Result<ExitCode> {
+    if let IndexCommand::Gc { older_than, apply } = command {
+        let report = hzr_index::prune_unused_indexes(
+            &config.data_dir,
+            &hzr_index::IndexGcOptions {
+                older_than_days: older_than,
+                dry_run: !apply,
+                ..Default::default()
+            },
+        )?;
+        if json {
+            print_json(&report)?;
+        } else {
+            let mode = if report.dry_run { "dry-run" } else { "applied" };
+            let removed_count = report
+                .candidates
+                .iter()
+                .filter(|entry| entry.removed)
+                .count();
+            println!(
+                "index-gc mode={} scanned={} matched={} removed={} reclaimable_bytes={} reclaimed_bytes={} busy={}",
+                mode,
+                report.scanned_workspaces,
+                report.candidates.len(),
+                removed_count,
+                report.total_reclaimable_bytes,
+                report.total_reclaimed_bytes,
+                report.skipped_busy.len(),
+            );
+            for entry in &report.candidates {
+                println!(
+                    "  {:?} {} bytes={} age={}d ({})",
+                    entry.reason,
+                    entry.index_dir.display(),
+                    entry.reclaimable_bytes,
+                    entry.age_days,
+                    entry
+                        .workspace_root
+                        .as_ref()
+                        .map_or_else(|| "orphaned".into(), |p| p.display().to_string()),
+                );
+            }
+            if report.dry_run && !report.candidates.is_empty() {
+                println!(
+                    "rerun with `hzr index gc --older-than {older_than} --apply` to reclaim disk space"
+                );
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let workspace_path = match &command {
         IndexCommand::Status { workspace } | IndexCommand::Init { workspace } => {
             canonical_directory(workspace.as_deref())?
         }
+        IndexCommand::Gc { .. } => unreachable!("handled above"),
     };
     let deadlines = Deadlines::default();
     let workspace = Workspace::discover_managed(
@@ -2029,6 +2090,7 @@ async fn execute_index(config: &Config, command: IndexCommand, json: bool) -> Re
     match &command {
         IndexCommand::Status { .. } => workspace.require_single_index()?,
         IndexCommand::Init { .. } => workspace.require_managed_index()?,
+        IndexCommand::Gc { .. } => unreachable!("handled above"),
     }
     let grepai = GrepAi::connect(config.engines.binary("grepai"), workspace, deadlines).await?;
 
@@ -2055,6 +2117,7 @@ async fn execute_index(config: &Config, command: IndexCommand, json: bool) -> Re
                 print_index_init(outcome, &status)?;
             }
         }
+        IndexCommand::Gc { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2261,9 +2324,11 @@ async fn initialize(
     if let Some(backup) = &project_mcp_plan.backup_path {
         transaction.capture(backup)?;
     }
+    let registration_lock_path = registration_path.with_file_name(".workspace.json.lock");
     transaction.capture(&planned_workspace.index.project_entry)?;
     transaction.capture(&planned_workspace.index.directory)?;
     transaction.capture(&registration_path)?;
+    transaction.capture(&registration_lock_path)?;
 
     let applied = async {
         let backup = if existed && (reset || data_dir_changed || instruction_scope_changed) {
@@ -2327,6 +2392,7 @@ async fn initialize(
         }
         transaction.mark_written(&planned_workspace.index.project_entry)?;
         transaction.mark_written(&registration_path)?;
+        transaction.mark_written(&registration_lock_path)?;
         inject_init_failure("after_workspace")?;
         Ok::<_, anyhow::Error>((
             backup,
@@ -2907,6 +2973,19 @@ async fn initialize_if_needed(
     };
 
     let workspace_root = canonical_directory(None)?;
+    // 0.13.0: автозапуск SessionStart в эфемерных каталогах (/tmp, /var/folders, Claude
+    // scratch-workspaces) не должен регистрировать воркспейс или создавать `.codex/config.toml`.
+    if session_start_hook && hzr_index::is_ephemeral_temp_path(&workspace_root) {
+        if json {
+            print_json(&serde_json::json!({
+                "outcome": "ephemeral_skipped",
+                "workspace": workspace_root,
+                "changed": false,
+                "config_created": config_created,
+            }))?;
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     if config.activation.mode == hzr_core::ActivationMode::Selected
         && !activation::is_enabled(&config, &workspace_root)
             .await
@@ -3394,9 +3473,11 @@ async fn set_workspace_activation(
         for directory in init_transaction_directories(&config, &workspace) {
             transaction.capture(&directory)?;
         }
+        let registration_lock_path = registration_path.with_file_name(".workspace.json.lock");
         transaction.capture(&workspace.index.project_entry)?;
         transaction.capture(&workspace.index.directory)?;
         transaction.capture(&registration_path)?;
+        transaction.capture(&registration_lock_path)?;
     }
     for report in &client_plan {
         capture_activation_mutation(
@@ -3446,6 +3527,7 @@ async fn set_workspace_activation(
             transaction.mark_written(&workspace.index.project_entry)?;
             transaction.mark_written(&workspace.index.directory)?;
             transaction.mark_written(&registration_path)?;
+            transaction.mark_written(&registration_path.with_file_name(".workspace.json.lock"))?;
         }
         inject_activation_failure("workspace")?;
         config.write(config_path)?;
@@ -3691,7 +3773,11 @@ async fn initialize_workspace_at_inner(
         IndexPlacement::LegacyProject { .. } => ("migration_required", false),
         placement => bail!("unsupported grepai placement: {placement:?}"),
     };
-    if !legacy && warm_index {
+    if !legacy
+        && warm_index
+        && config.engines.auto_index
+        && !hzr_index::is_ephemeral_workspace_path(&workspace.identity.root)
+    {
         // The workspace registration above is the part `init` owns; warming the index needs the
         // pinned engine. A bundle always ships one, but a source checkout or a partially
         // installed host may not have it yet, and `init --if-needed` also runs from the
@@ -4095,6 +4181,7 @@ async fn execute_memory(config: &Config, command: MemoryCommand, json: bool) -> 
             topic,
             keyword,
             limit,
+            max_tokens,
             expand,
             scope,
         } => {
@@ -4108,6 +4195,7 @@ async fn execute_memory(config: &Config, command: MemoryCommand, json: bool) -> 
                     limit: if expand.is_some() { 100 } else { limit },
                     keyword,
                     scope: scope.into(),
+                    max_tokens,
                 })
                 .await?;
             if json {
@@ -4124,7 +4212,17 @@ async fn execute_memory(config: &Config, command: MemoryCommand, json: bool) -> 
                     response.memories.as_slice()
                 };
                 print_memories(memories, expand.is_some())?;
-                if response.count < response.total_matches {
+                if response.truncated {
+                    let omitted = if response.omitted_ids.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; omitted ids: {}", response.omitted_ids.join(", "))
+                    };
+                    println!(
+                        "recall truncated at ~{} tokens (showing {} of {} matches{omitted}); use `hzr memory get <id>` or `--max-tokens`",
+                        response.estimated_tokens, response.count, response.total_matches
+                    );
+                } else if response.count < response.total_matches {
                     println!(
                         "showing {} of {} matches; rerun with --limit {}",
                         response.count,
@@ -4501,14 +4599,33 @@ async fn execute_codec(config: &Config, command: CodecCommand, json: bool) -> Re
 async fn execute_billing(config: &Config, command: BillingCommand, json: bool) -> Result<ExitCode> {
     match command {
         BillingCommand::Catalog => {
-            let catalog = load_pricing_catalog(config.billing.pricing_file.as_deref())?;
+            let catalog = load_pricing_catalog_layered(
+                &config.data_dir,
+                config.billing.pricing_file.as_deref(),
+            )?;
+            let freshness = catalog_freshness(&catalog);
             if json {
                 print_json(&catalog)?;
             } else {
+                let freshness_label = if freshness.stale {
+                    match (freshness.age_days, freshness.max_age_days) {
+                        (Some(age), Some(max_age)) => format!("stale({age}d/{max_age}d)"),
+                        (Some(age), None) => format!("stale({age}d)"),
+                        _ => "stale".into(),
+                    }
+                } else if let Some(age) = freshness.age_days {
+                    format!("fresh({age}d)")
+                } else {
+                    "fresh".into()
+                };
                 println!(
-                    "pricing-catalog identity={} retrieved={} entries={} runtime-network=false override={}",
+                    "pricing-catalog identity={} retrieved={} freshness={} active={} expired={} upcoming={} entries={} runtime-network=false override={}",
                     catalog.identity,
                     catalog.retrieved_at,
+                    freshness_label,
+                    freshness.active_entries,
+                    freshness.expired_entries,
+                    freshness.upcoming_expirations.len(),
                     catalog.entries.len(),
                     config
                         .billing
@@ -4519,6 +4636,66 @@ async fn execute_billing(config: &Config, command: BillingCommand, json: bool) -
                 for entry in catalog.entries {
                     println!("{}", format_pricing_entry(&entry));
                 }
+            }
+        }
+        BillingCommand::Update { file, url } => {
+            let raw = if let Some(path) = file {
+                let bytes = read_bounded_regular_file(&path, 1_048_576).with_context(|| {
+                    format!(
+                        "pricing catalog must be a regular non-symlink file of at most 1 MiB: {}",
+                        path.display()
+                    )
+                })?;
+                String::from_utf8(bytes).context("pricing catalog must be valid UTF-8")?
+            } else {
+                let target_url = url.unwrap_or_else(|| {
+                    "https://raw.githubusercontent.com/heAdz0r/hzr/main/data/pricing/public-api-pricing-2026-12-24-v1.json".to_owned()
+                });
+                if !target_url.starts_with("https://") {
+                    bail!("billing catalog update URL must use https://");
+                }
+                let http = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(15))
+                    .user_agent(format!("hzr/{}", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .context("failed to build HTTP client for billing update")?;
+                let response = http
+                    .get(&target_url)
+                    .send()
+                    .await
+                    .with_context(|| format!("failed to fetch pricing catalog from {target_url}"))?
+                    .error_for_status()
+                    .with_context(|| format!("pricing catalog request failed for {target_url}"))?;
+                let bytes = response
+                    .bytes()
+                    .await
+                    .context("failed to read pricing catalog response body")?;
+                if bytes.len() > 1_048_576 {
+                    bail!("pricing catalog response exceeds 1 MiB limit");
+                }
+                String::from_utf8(bytes.to_vec())
+                    .context("pricing catalog response must be valid UTF-8")?
+            };
+            let validated = validate_catalog_json(&raw)
+                .context("downloaded pricing catalog failed strict schema validation")?;
+            let target = local_updated_catalog_path(&config.data_dir);
+            adoption::atomic_write(&target, raw.as_bytes())?;
+            if json {
+                print_json(&serde_json::json!({
+                    "updated": true,
+                    "path": target,
+                    "identity": validated.identity,
+                    "retrieved_at": validated.retrieved_at,
+                    "entries": validated.entries.len(),
+                }))?;
+            } else {
+                println!(
+                    "pricing-catalog-updated identity={} retrieved={} entries={} path={}",
+                    validated.identity,
+                    validated.retrieved_at,
+                    validated.entries.len(),
+                    target.display(),
+                );
             }
         }
         BillingCommand::Receipt { file } => {

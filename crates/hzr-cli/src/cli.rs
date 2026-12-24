@@ -613,6 +613,17 @@ pub enum AgentsUsageCommand {
 pub enum BillingCommand {
     #[command(about = "Show the embedded and optional user-overridden public pricing catalog")]
     Catalog,
+    #[command(
+        about = "Refresh the local public pricing catalog from a verified URL or local JSON file"
+    )]
+    Update {
+        /// Optional local JSON catalog file to validate and install (avoids network access)
+        #[arg(long, value_name = "FILE", conflicts_with = "url")]
+        file: Option<PathBuf>,
+        /// Optional HTTPS URL serving a schema-v1 HZR pricing catalog JSON
+        #[arg(long, value_name = "URL", conflicts_with = "file")]
+        url: Option<String>,
+    },
     #[command(about = "Ingest one strict JSON provider receipt through the authenticated daemon")]
     Receipt {
         /// JSON file containing one paired provider receipt; stdin is not accepted implicitly
@@ -728,6 +739,15 @@ pub enum IndexCommand {
         /// Workspace root that receives the canonical index
         #[arg(long, value_name = "DIR")]
         workspace: Option<PathBuf>,
+    },
+    #[command(about = "Preview or prune unused, stale, or ephemeral grepai workspace indexes")]
+    Gc {
+        /// Consider indexes untouched for at least this many days stale
+        #[arg(long, default_value_t = 30, value_name = "DAYS")]
+        older_than: u64,
+        /// Actually remove matched indexes (default is dry-run preview)
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -879,6 +899,9 @@ pub enum MemoryCommand {
         /// Maximum number of memories to return (1-100)
         #[arg(long, default_value_t = 10, value_parser = parse_limit)]
         limit: usize,
+        /// Hard token budget for recalled memories (default 4000, max 16000)
+        #[arg(long, value_name = "TOKENS")]
+        max_tokens: Option<usize>,
         /// Print the complete record for one returned memory id
         #[arg(long, value_name = "ID")]
         expand: Option<String>,

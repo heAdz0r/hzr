@@ -24,7 +24,9 @@ EXPECTED_COUNT = 134  # 1.1.0 (US-014)
 # `contains_unattestable_construct`, so their three dead_code warnings (and
 # `contains_substitution`'s) are gone: 137 -> 134. No warning was added; other entries only
 # moved lines in the files the upstream v1.1.0 sync edited.
-EXPECTED_SHA256 = "a204e29a5e8912f5927da57800b06490f136c9034160c1596749eb43f0d48422"  # 1.1.0 (US-014)
+# 0.13.0: синхронизация с upstream RTK v1.4.0 + фиксы E1/E5/security. Количество предупреждений
+# осталось прежним (134), изменились только номера строк после правок.
+EXPECTED_SHA256 = "1e0f1f11cb5b8e98f09f5833f57c38980e0d422d56192f67377a0581ba269380"  # 0.13.0 (1.4.0-fork.1)
 
 
 def main() -> int:

@@ -51,26 +51,22 @@ patch_sha256 = [
 
 [[engine]]
 name = "icm"
-version = "0.10.61"
-tag = "icm-v0.10.61"
-commit = "c3a1bac7cfe401b55fd66af16dfc0c774c02167a"
+version = "0.11.9"
+tag = "icm-v0.11.9"
+commit = "34626a69996e8dc983a7c64d96400dc06807f045"
 repository = "https://github.com/rtk-ai/icm"
 license = "Apache-2.0"
 binary = "icm"
 patches = [
-  "patches/icm/0.10.61-refresh-workspace-lock.patch",
-  "patches/icm/0.10.61-exit-with-parent.patch",
-  "patches/icm/0.10.61-http-recall-filter-headroom.patch",
+  "patches/icm/0.11.9-exit-with-parent.patch",
 ]
 patch_sha256 = [
-  "cd38e20e32f352bfde93a4ce297799ef8b5f984f8af928409ef0f3e47102e586",
-  "c2e6bde8b70c9fa4baa2383cbf7eb641c31b201c0a3b6cb44cff19b538b7cda8",
-  "2562ed26c3df8f48a9d19ca351a916afdd2b60c6439e9d7e58662085baed6730",
+  "a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323",
 ]
 
 [[engine]]
 name = "rtk"
-version = "1.1.0-fork.1"
+version = "1.4.0-fork.1"
 tag = "worktree-snapshot"
 commit = "5f403c465cbdbe148e9ca03e0ac8e856eef0bfee"
 repository = "https://github.com/heAdz0r/rtk.git"
@@ -87,9 +83,9 @@ source_status_sha256 = "cc3d82662a190ffcc5f9e7cd8bfff3dec985fd1a068bc58acc40c62f
 
 [[engine]]
 name = "rtk-upstream-reference"
-version = "0.50.0"
-tag = "v0.50.0"
-commit = "1d87b8e719ce0a50c223cd93ca64dd16921f9aec"
+version = "1.4.0"
+tag = "v1.4.0"
+commit = "53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56"
 repository = "https://github.com/rtk-ai/rtk"
 license = "Apache-2.0"
 binary = ""

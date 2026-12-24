@@ -88,7 +88,7 @@ for HZR_INSTALL_OUTPUT in \
   '[3/5] Unpacking and checking the bundle contents' \
   '[4/5] Placing the files and command-line entry points' \
   '[5/5] Registering this project and starting the background service' \
-  'HZR v0.12.2 is installed.' \
+  'HZR v0.13.0 is installed.' \
   'What went where' \
   'Next steps' \
   'hzr doctor --workspace .'; do
@@ -143,11 +143,11 @@ run_hzr() {
   PATH="${HZR_INSTALLED_BIN}:${HZR_SMOKE_TEMP}/tools:/usr/bin:/bin" \
     "${HZR_INSTALLED_BIN}/hzr" "$@"
 }
-PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" hzr --version | grep -Fx "hzr 0.12.2" >/dev/null
+PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" hzr --version | grep -Fx "hzr 0.13.0" >/dev/null
 PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" rtk --version \
-  | grep -Fx "rtk 1.1.0-fork.1" >/dev/null
+  | grep -Fx "rtk 1.4.0-fork.1" >/dev/null
 "${HZR_INSTALLED_ROOT}/engines/grepai" version | grep -F "1.2.0" >/dev/null
-"${HZR_INSTALLED_ROOT}/engines/icm" --version | grep -F "0.10.61" >/dev/null
+"${HZR_INSTALLED_ROOT}/engines/icm" --version | grep -F "0.11.9" >/dev/null
 "${HZR_INSTALLED_ROOT}/engines/node" --version | grep -Fx "v22.17.1" >/dev/null
 for HZR_VISUALIZER_FILE in index.html assets/app.css assets/app.js hzr-hero.png; do
   if [[ ! -f "${HZR_INSTALLED_ROOT}/share/hzr/visualizer/${HZR_VISUALIZER_FILE}" ]]; then
@@ -214,14 +214,26 @@ if [[ -f "${HZR_CLAUDE_DESKTOP_CONFIG}" ]] && \
 fi
 
 case "$(uname -s)" in
-  Darwin) HZR_SERVICE_DEFINITION="${HZR_SMOKE_TEMP}/home/Library/LaunchAgents/dev.headz0r.hzr.hzrd.plist" ;;
-  Linux) HZR_SERVICE_DEFINITION="${HZR_SMOKE_TEMP}/home/.config/systemd/user/dev.headz0r.hzr.hzrd.service" ;;
+  Darwin)
+    HZR_SERVICE_DEFINITION="${HZR_SMOKE_TEMP}/home/Library/LaunchAgents/dev.headz0r.hzr.hzrd.plist"
+    HZR_SERVICE_EXECUTABLE="service/hzrd"
+    HZR_SERVICE_EXECUTABLE_PATH="${HZR_SMOKE_TEMP}/home/.local/share/hzr/service/hzrd"
+    if [[ -L "${HZR_SERVICE_EXECUTABLE_PATH}" || ! -x "${HZR_SERVICE_EXECUTABLE_PATH}" ]]; then
+      echo "macOS service daemon must be a real executable at an upgrade-stable path" >&2
+      exit 1
+    fi
+    cmp "${HZR_SERVICE_EXECUTABLE_PATH}" "${HZR_INSTALLED_ROOT}/bin/hzrd"
+    ;;
+  Linux)
+    HZR_SERVICE_DEFINITION="${HZR_SMOKE_TEMP}/home/.config/systemd/user/dev.headz0r.hzr.hzrd.service"
+    HZR_SERVICE_EXECUTABLE="current/bin/hzrd"
+    ;;
   *) echo "unsupported service smoke platform" >&2; exit 1 ;;
 esac
 if [[ ! -f "${HZR_SERVICE_DEFINITION}" ]] || \
-  ! grep -F "current/bin/hzrd" "${HZR_SERVICE_DEFINITION}" >/dev/null || \
+  ! grep -F "${HZR_SERVICE_EXECUTABLE}" "${HZR_SERVICE_DEFINITION}" >/dev/null || \
   grep -F "/versions/" "${HZR_SERVICE_DEFINITION}" >/dev/null; then
-  echo "production service definition does not use the stable current/bin/hzrd" >&2
+  echo "production service definition does not use the platform's stable daemon path" >&2
   exit 1
 fi
 if [[ ! -s "${HZR_SERVICE_LOG}" ]]; then
@@ -559,7 +571,7 @@ case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) HZR_SMOKE_PLATFORM="linux-x64" ;;
   *) echo "unsupported upgrade-smoke platform" >&2; exit 1 ;;
 esac
-HZR_UPGRADE_VERSION="0.12.2-upgrade-smoke"
+HZR_UPGRADE_VERSION="0.13.0-upgrade-smoke"
 HZR_UPGRADE_ARTIFACT="hzr-v${HZR_UPGRADE_VERSION}-${HZR_SMOKE_PLATFORM}.tar.gz"
 HZR_UPGRADE_CHECKSUMS="${HZR_SMOKE_TEMP}/SHA256SUMS.upgrade"
 awk -v artifact="${HZR_UPGRADE_ARTIFACT}" \
@@ -602,12 +614,12 @@ if [[ "${HZR_RESOLVED_ENGINES}" != "${HZR_EXPECTED_ENGINES}" ]]; then
   exit 1
 fi
 
-PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" hzr --version | grep -Fx "hzr 0.12.2" >/dev/null
+PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" hzr --version | grep -Fx "hzr 0.13.0" >/dev/null
 PATH="${HZR_INSTALLED_BIN}:/usr/bin:/bin" rtk --version \
-  | grep -Fx "rtk 1.1.0-fork.1" >/dev/null
-"${HZR_CURRENT_LINK}/engines/rtk" --version | grep -Fx "rtk 1.1.0-fork.1" >/dev/null
+  | grep -Fx "rtk 1.4.0-fork.1" >/dev/null
+"${HZR_CURRENT_LINK}/engines/rtk" --version | grep -Fx "rtk 1.4.0-fork.1" >/dev/null
 "${HZR_CURRENT_LINK}/engines/grepai" version | grep -F "1.2.0" >/dev/null
-"${HZR_CURRENT_LINK}/engines/icm" --version | grep -F "0.10.61" >/dev/null
+"${HZR_CURRENT_LINK}/engines/icm" --version | grep -F "0.11.9" >/dev/null
 "${HZR_CURRENT_LINK}/engines/node" --version | grep -Fx "v22.17.1" >/dev/null
 
 # The engine directory HZR actually reports must be the stable current/ path, not a

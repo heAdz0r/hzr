@@ -23,9 +23,9 @@ additional pinned engines plus a private Node.js runtime without removing their 
 
 | Component | Version | License | Source | Role |
 |---|---:|---|---|---|
-| heAdz0r RTK fork-core | 1.1.0-fork.1 | MIT | https://github.com/heAdz0r/rtk | HZR-owned runtime; immutable v0.1.0 baseline plus versioned current engine |
-| upstream RTK | 0.44.1 (import), 1.1.0 (selective re-implementation) | Apache-2.0 | https://github.com/rtk-ai/rtk | provenance/reference pin; never built as HZR runtime; fixes re-implemented only from the Apache-2.0 `src/` tree, never from the BUSL-1.1 `engine/`, `proxy/` or `plugin/` crates |
-| ICM | 0.10.61 | Apache-2.0 | https://github.com/rtk-ai/icm | lockfile-corrected runtime |
+| heAdz0r RTK fork-core | 1.4.0-fork.1 | MIT | https://github.com/heAdz0r/rtk | HZR-owned runtime; immutable v0.1.0 baseline plus versioned current engine |
+| upstream RTK | 0.44.1 (import), 1.4.0 (selective re-implementation) | Apache-2.0 | https://github.com/rtk-ai/rtk | provenance/reference pin; never built as HZR runtime; fixes re-implemented only from the Apache-2.0 `src/` and `text/` trees, never from the BUSL-1.1 `engine/`, `proxy/` or `plugin/` crates |
+| ICM | 0.11.9 | Apache-2.0 | https://github.com/rtk-ai/icm | parent-watchdog-patched runtime (lean `http-api,backend-sqlite` build) |
 | grepai | 1.2.0 | MIT | https://github.com/yoanbernabeu/grepai | patched runtime |
 | Caveman design-derived codec | 1.9.1 reference | MIT | https://github.com/JuliusBrussee/caveman | design reference |
 | caveman-code managed SDK | 0.65.2 | MIT | https://github.com/JuliusBrussee/caveman-code | managed runtime |
@@ -69,15 +69,13 @@ this change. Patch SHA-256:
 grepai 1.2.0 ships the event-queue backpressure fix upstream (0.38.0, #326), so HZR no longer
 patches it.
 
-HZR applies `patches/icm/0.10.61-refresh-workspace-lock.patch` to the pinned ICM source. The patch
-only brings the `icm-cli` package version in upstream's committed `Cargo.lock` from `0.10.54` to the
-source package version `0.10.61`, allowing the otherwise unchanged source to build under `--locked`.
-Patch SHA-256: `cd38e20e32f352bfde93a4ce297799ef8b5f984f8af928409ef0f3e47102e586`.
-
-HZR also applies `patches/icm/0.10.61-exit-with-parent.patch` to the pinned ICM source. The patch
+HZR applies `patches/icm/0.11.9-exit-with-parent.patch` to the pinned ICM 0.11.9 source. The patch
 adds an opt-in parent watchdog to `icm serve`: when the launcher exports `ICM_EXIT_WITH_PARENT_PID`,
 the server exits once that parent process is gone, so an HZR daemon that was killed or crashed can
-no longer leave an orphaned memory server behind. Modified-source distributions must retain ICM's
+no longer leave an orphaned memory server behind. Patch SHA-256:
+`a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323`. ICM 0.11.9 ships recall v2 with
+native filter headroom and an up-to-date `Cargo.lock` upstream, so the earlier 0.10.61 lockfile
+and headroom patches are no longer needed. Modified-source distributions must retain ICM's
 Apache-2.0 license and identify this change. Patch SHA-256:
 `c2e6bde8b70c9fa4baa2383cbf7eb641c31b201c0a3b6cb44cff19b538b7cda8`.
 

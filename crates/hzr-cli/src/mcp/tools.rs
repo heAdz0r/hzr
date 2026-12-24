@@ -467,6 +467,13 @@ fn raw_tool_definitions() -> Vec<ToolDefinition> {
                             "default": 5,
                             "description": "Maximum memories returned.",
                         },
+                        "max_tokens": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 16000,
+                            "default": 4000,
+                            "description": "Token budget; excess IDs go to omitted_ids.",
+                        },
                         "scope": {
                             "type": "string",
                             "enum": ["project", "global", "project_and_global"],
@@ -476,7 +483,7 @@ fn raw_tool_definitions() -> Vec<ToolDefinition> {
                         "full": {
                             "type": "boolean",
                             "default": false,
-                            "description": "Return complete memory bodies. By default each body is cut at 700 characters and names the hzr_memory_get call for the rest.",
+                            "description": "Return full bodies (default trims at 700 chars; use hzr_memory_get for more).",
                         },
                     },
                     "required": ["query"],
@@ -489,6 +496,9 @@ fn raw_tool_definitions() -> Vec<ToolDefinition> {
                         "count": {"type": "integer", "minimum": 0},
                         "total_matches": {"type": "integer", "minimum": 0},
                         "memories": {"type": "array", "items": memory_record_schema()},
+                        "truncated": {"type": "boolean"},
+                        "omitted_ids": {"type": "array", "items": {"type": "string"}},
+                        "estimated_tokens": {"type": "integer", "minimum": 0},
                     },
                     "required": ["count", "total_matches", "memories"],
                 },

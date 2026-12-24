@@ -345,7 +345,7 @@ async fn test_adapter_passes_complete_shell_program_to_fork_rewrite() -> Result<
     let marker = directory.path().join("raw-command");
     let marker_text = marker.to_string_lossy().replace('\'', "'\\''");
     let body = format!(
-        "printf '%s' \"$2\" > '{marker_text}'; printf '{{\"decision\":\"deny\",\"reason\":\"permission_policy\"}}'"
+        "if [ \"$2\" = \"--\" ]; then printf '%s' \"$3\" > '{marker_text}'; else printf '%s' \"$2\" > '{marker_text}'; fi; printf '{{\"decision\":\"deny\",\"reason\":\"permission_policy\"}}'"
     );
     let fork = FakeFork::new(PINNED_RTK_VERSION, &body)?;
     let adapter = PinnedRtkAdapter::detect(fork.config()).await;

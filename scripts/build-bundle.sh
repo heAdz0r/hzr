@@ -284,70 +284,53 @@ fi
 "${HZR_ENGINE_OUTPUT}/grepai" version | grep -F "1.2.0" >/dev/null
 "${HZR_ENGINE_OUTPUT}/grepai" watch --help | grep -F -- "--no-worktree-discovery" >/dev/null
 
+# 0.13.0: ICM 0.11.9 ships recall v2 with native filter headroom and a matching Cargo.lock;
+# only the parent-watchdog patch remains.
 verify_sha256 \
-  "cd38e20e32f352bfde93a4ce297799ef8b5f984f8af928409ef0f3e47102e586" \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-refresh-workspace-lock.patch"
-# 0.8.1: the parent watchdog makes an owned `icm serve` exit with its launcher.
-verify_sha256 \
-  "c2e6bde8b70c9fa4baa2383cbf7eb641c31b201c0a3b6cb44cff19b538b7cda8" \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-exit-with-parent.patch"
-# 0.11.1: HTTP /recall widens the candidate pool before a topic/project/keyword filter.
-verify_sha256 \
-  "2562ed26c3df8f48a9d19ca351a916afdd2b60c6439e9d7e58662085baed6730" \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-http-recall-filter-headroom.patch"
+  "a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323" \
+  "${HZR_REPOSITORY_ROOT}/patches/icm/0.11.9-exit-with-parent.patch"
 hzr_build_stage "Building the pinned ICM engine"
 HZR_RUST_TOOLCHAIN_KEY="$(component_cache_key "$(rustc -Vv)" "$(cargo -V)")"
 HZR_ICM_LICENSE_SOURCE="${HZR_BUILD_TEMP}/icm.LICENSE"
 HZR_ICM_CACHE_KEY="$(component_cache_key \
-  icm 0.10.61 c3a1bac7cfe401b55fd66af16dfc0c774c02167a \
-  cd38e20e32f352bfde93a4ce297799ef8b5f984f8af928409ef0f3e47102e586 \
-  c2e6bde8b70c9fa4baa2383cbf7eb641c31b201c0a3b6cb44cff19b538b7cda8 \
-  2562ed26c3df8f48a9d19ca351a916afdd2b60c6439e9d7e58662085baed6730 \
-  embeddings-static,http-api,backend-sqlite "${HZR_PLATFORM}" \
+  icm 0.11.9 34626a69996e8dc983a7c64d96400dc06807f045 \
+  a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323 \
+  http-api,backend-sqlite "${HZR_PLATFORM}" \
   "${HZR_RUST_TOOLCHAIN_KEY}" "${HZR_BUILD_SCRIPT_SHA256}")"
 if restore_cached_component \
   icm "${HZR_ICM_CACHE_KEY}" "${HZR_ENGINE_OUTPUT}/icm" \
   "${HZR_ICM_LICENSE_SOURCE}" \
   "db0693db32ddac486c96656ec8b827467c1d5d7dc7468eaa0051298425edf2cc" && \
-  "${HZR_ENGINE_OUTPUT}/icm" --version | grep -F "0.10.61" >/dev/null; then
+  "${HZR_ENGINE_OUTPUT}/icm" --version | grep -F "0.11.9" >/dev/null; then
   :
 else
   clone_at_commit \
     "https://github.com/rtk-ai/icm" \
-    "c3a1bac7cfe401b55fd66af16dfc0c774c02167a" \
+    "34626a69996e8dc983a7c64d96400dc06807f045" \
     "${HZR_BUILD_TEMP}/icm"
   git -C "${HZR_BUILD_TEMP}/icm" apply --check \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-refresh-workspace-lock.patch"
+    "${HZR_REPOSITORY_ROOT}/patches/icm/0.11.9-exit-with-parent.patch"
   git -C "${HZR_BUILD_TEMP}/icm" apply \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-refresh-workspace-lock.patch"
-  git -C "${HZR_BUILD_TEMP}/icm" apply --check \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-exit-with-parent.patch"
-  git -C "${HZR_BUILD_TEMP}/icm" apply \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-exit-with-parent.patch"
-  # 0.11.1: HTTP /recall filter headroom.
-  git -C "${HZR_BUILD_TEMP}/icm" apply --check \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-http-recall-filter-headroom.patch"
-  git -C "${HZR_BUILD_TEMP}/icm" apply \
-    "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-http-recall-filter-headroom.patch"
+    "${HZR_REPOSITORY_ROOT}/patches/icm/0.11.9-exit-with-parent.patch"
   cargo build \
     --manifest-path "${HZR_BUILD_TEMP}/icm/Cargo.toml" \
     --locked --release --package icm-cli \
-    --no-default-features --features "embeddings-static,http-api,backend-sqlite"
+    --no-default-features --features "http-api,backend-sqlite"
   install -m 0755 "${HZR_BUILD_TEMP}/icm/target/release/icm" "${HZR_ENGINE_OUTPUT}/icm"
   install -m 0644 "${HZR_BUILD_TEMP}/icm/LICENSE" "${HZR_ICM_LICENSE_SOURCE}"
   store_cached_component \
     icm "${HZR_ICM_CACHE_KEY}" "${HZR_ENGINE_OUTPUT}/icm" "${HZR_ICM_LICENSE_SOURCE}"
 fi
-"${HZR_ENGINE_OUTPUT}/icm" --version | grep -F "0.10.61" >/dev/null
+"${HZR_ENGINE_OUTPUT}/icm" --version | grep -F "0.11.9" >/dev/null
 
 hzr_build_stage "Building the managed RTK fork-core"
 HZR_FORK_CACHE_KEY="$(component_cache_key \
-  rtk 1.1.0-fork.1 "$(sha256_file "${HZR_REPOSITORY_ROOT}/fork-core/CURRENT_ENGINE_V1.tsv")" \
+  rtk 1.4.0-fork.1 "$(sha256_file "${HZR_REPOSITORY_ROOT}/fork-core/CURRENT_ENGINE_V1.tsv")" \
   "$(sha256_file "${HZR_REPOSITORY_ROOT}/fork-core/rtk/Cargo.lock")" \
   "${HZR_PLATFORM}" "${HZR_RUST_TOOLCHAIN_KEY}" "${HZR_BUILD_SCRIPT_SHA256}")"
 if restore_cached_component \
   rtk "${HZR_FORK_CACHE_KEY}" "${HZR_ENGINE_OUTPUT}/rtk" "" "" && \
-  "${HZR_ENGINE_OUTPUT}/rtk" --version | grep -Fx "rtk 1.1.0-fork.1" >/dev/null; then
+  "${HZR_ENGINE_OUTPUT}/rtk" --version | grep -Fx "rtk 1.4.0-fork.1" >/dev/null; then
   :
 else
   HZR_FORK_TARGET="${HZR_BUILD_TEMP}/rtk-target"
@@ -357,7 +340,7 @@ else
   install -m 0755 "${HZR_FORK_TARGET}/release/rtk" "${HZR_ENGINE_OUTPUT}/rtk"
   store_cached_component rtk "${HZR_FORK_CACHE_KEY}" "${HZR_ENGINE_OUTPUT}/rtk" ""
 fi
-"${HZR_ENGINE_OUTPUT}/rtk" --version | grep -Fx "rtk 1.1.0-fork.1" >/dev/null
+"${HZR_ENGINE_OUTPUT}/rtk" --version | grep -Fx "rtk 1.4.0-fork.1" >/dev/null
 
 hzr_build_stage "Building the pinned agtx runtime and observer"
 HZR_AGTX_COMMIT="d307c4c182dff19a65370a50403185cb826f7f49"
@@ -508,12 +491,9 @@ cargo build \
   --locked --release --workspace
 install -m 0755 "${HZR_REPOSITORY_ROOT}/target/release/hzr" "${HZR_BINARY_OUTPUT}/hzr"
 install -m 0755 "${HZR_REPOSITORY_ROOT}/target/release/hzrd" "${HZR_BINARY_OUTPUT}/hzrd"
-# 0.9.4: give the bundled binaries a stable ad-hoc code-signing identity. The linker's
-# default ad-hoc identifier (`hzrd-<cargo metadata hash>`) changes with every version bump,
-# and macOS Background Task Management treats a legacy agent whose executable identity
-# changed as an updated item: it mints a new item UUID, re-posts the background-activity
-# notification and leaves the previous generation as a duplicate "hzrd" row in
-# System Settings > Login Items. The signature stays ad-hoc (no Developer ID is involved).
+# Keep the signing identifiers predictable. An ad-hoc designated requirement still
+# contains a build-specific cdhash; this does not preserve TCC grants across builds.
+# The service installer separately keeps the daemon's physical executable path stable.
 if [[ "$(uname -s)" == "Darwin" ]]; then
   codesign --force --sign - --identifier dev.headz0r.hzr "${HZR_BINARY_OUTPUT}/hzr"
   codesign --force --sign - --identifier dev.headz0r.hzr.hzrd "${HZR_BINARY_OUTPUT}/hzrd"
@@ -571,14 +551,8 @@ install -m 0644 \
   "${HZR_REPOSITORY_ROOT}/patches/grepai/1.2.0-disable-worktree-discovery.patch" \
   "${HZR_PROVENANCE_OUTPUT}/patches/grepai/1.2.0-disable-worktree-discovery.patch"
 install -m 0644 \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-refresh-workspace-lock.patch" \
-  "${HZR_PROVENANCE_OUTPUT}/patches/icm/0.10.61-refresh-workspace-lock.patch"
-install -m 0644 \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-exit-with-parent.patch" \
-  "${HZR_PROVENANCE_OUTPUT}/patches/icm/0.10.61-exit-with-parent.patch"
-install -m 0644 \
-  "${HZR_REPOSITORY_ROOT}/patches/icm/0.10.61-http-recall-filter-headroom.patch" \
-  "${HZR_PROVENANCE_OUTPUT}/patches/icm/0.10.61-http-recall-filter-headroom.patch"
+  "${HZR_REPOSITORY_ROOT}/patches/icm/0.11.9-exit-with-parent.patch" \
+  "${HZR_PROVENANCE_OUTPUT}/patches/icm/0.11.9-exit-with-parent.patch"
 install -m 0644 \
   "${HZR_REPOSITORY_ROOT}/patches/agtx/1.0.4-readonly-observer.patch" \
   "${HZR_PROVENANCE_OUTPUT}/patches/agtx/1.0.4-readonly-observer.patch"

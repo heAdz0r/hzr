@@ -8,7 +8,7 @@ use hzr_core::{
     EfficiencySummary, EvasionSummary, HostVisibleEfficiencySummary, Ledger, LedgerSummary,
     OperationChannel, OperationFamilySummary, OperationModeSummary, OperationRoute, PricingCatalog,
     PrivacySafeOperationKey, RawPublicEstimate, RawPublicEstimateRequest, ReadPipelineSummary,
-    ReplacementCapability, StatsQuery, load_pricing_catalog, price_avoided_input_tokens,
+    ReplacementCapability, StatsQuery, load_pricing_catalog_layered, price_avoided_input_tokens,
     privacy_identity_hash,
 };
 use hzr_protocol::AccountingOperationKind; // 0.11.2: labels moved to hzr-core
@@ -406,7 +406,8 @@ pub async fn collect(
         report.raw_public_estimate_unavailable_reason = Some(PRICING_OPT_IN_REASON.to_owned());
         None
     } else {
-        match load_pricing_catalog(config.billing.pricing_file.as_deref()) {
+        match load_pricing_catalog_layered(&config.data_dir, config.billing.pricing_file.as_deref())
+        {
             Ok(catalog) => Some(catalog),
             Err(error) => {
                 report.raw_public_estimate_unavailable_reason = Some(error.to_string());

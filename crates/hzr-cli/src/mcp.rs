@@ -1028,6 +1028,12 @@ async fn recall(client: &DaemonClient, workspace: &str, arguments: &Value) -> Re
             parse_recall_scope,
             "project, global, project_and_global",
         )?,
+        max_tokens: optional_positive_u64(
+            arguments,
+            "max_tokens",
+            hzr_protocol::HARD_MAX_MEMORY_RECALL_MAX_TOKENS as u64,
+        )?
+        .map(|value| value as usize),
     };
     let full = arguments
         .get("full")

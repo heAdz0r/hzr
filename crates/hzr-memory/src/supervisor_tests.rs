@@ -27,7 +27,7 @@ impl Fixture {
         let executable = directory.path().join("fake-icm");
         fs::write(
             &executable,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'icm 0.10.61'; exit 0; fi\nexec sleep 60\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'icm 0.11.9'; exit 0; fi\nexec sleep 60\n",
         )?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

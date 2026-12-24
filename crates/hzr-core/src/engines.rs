@@ -83,23 +83,14 @@ mod tests {
             .iter()
             .find(|engine| engine.name == "icm")
             .expect("ICM pin");
-        // 0.8.1: the Cargo.lock refresh plus the parent-watchdog patch.
-        // 0.11.1: plus the HTTP /recall filter-headroom patch.
-        assert_eq!(
-            icm.patches,
-            [
-                "patches/icm/0.10.61-refresh-workspace-lock.patch",
-                "patches/icm/0.10.61-exit-with-parent.patch",
-                "patches/icm/0.10.61-http-recall-filter-headroom.patch" // 0.11.1
-            ]
-        );
+        // 0.13.0: ICM 0.11.9 включает recall v2 с нативным headroom и актуальный Cargo.lock,
+        // поэтому остаётся единственный патч watchdog родительского PID.
+        assert_eq!(icm.version, "0.11.9");
+        assert_eq!(icm.tag, "icm-v0.11.9");
+        assert_eq!(icm.patches, ["patches/icm/0.11.9-exit-with-parent.patch"]);
         assert_eq!(
             icm.patch_sha256,
-            [
-                "cd38e20e32f352bfde93a4ce297799ef8b5f984f8af928409ef0f3e47102e586",
-                "c2e6bde8b70c9fa4baa2383cbf7eb641c31b201c0a3b6cb44cff19b538b7cda8",
-                "2562ed26c3df8f48a9d19ca351a916afdd2b60c6439e9d7e58662085baed6730" // 0.11.1
-            ]
+            ["a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323"]
         );
 
         let caveman_code = manifest

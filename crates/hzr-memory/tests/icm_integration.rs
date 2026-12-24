@@ -211,7 +211,7 @@ async fn test_http_transport_does_not_silently_invoke_cli_when_fallback_is_disab
 #[tokio::test]
 async fn test_cli_fallback_parses_json_recall_but_not_human_store_output() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (listener, address) = bind_loopback().await?;
     drop(listener);
 
@@ -228,7 +228,7 @@ async fn test_cli_fallback_parses_json_recall_but_not_human_store_output() -> an
     assert_eq!(records[0].id, "01HZRCLI");
 
     let store_temp = TempDir::new()?;
-    let store_executable = fake_icm_script(&store_temp, "0.10.61")?;
+    let store_executable = fake_icm_script(&store_temp, "0.11.9")?;
     let (listener, store_address) = bind_loopback().await?;
     drop(listener);
     let store_client = IcmClient::from_config(config(
@@ -250,7 +250,7 @@ async fn test_cli_fallback_parses_json_recall_but_not_human_store_output() -> an
 #[tokio::test]
 async fn test_cli_memory_maintenance_uses_typed_list_before_mutation() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (listener, address) = bind_loopback().await?;
     drop(listener);
     let client = IcmClient::from_config(config(
@@ -277,7 +277,7 @@ async fn test_cli_memory_maintenance_uses_typed_list_before_mutation() -> anyhow
 #[tokio::test]
 async fn test_supervisor_owns_one_process_and_second_instance_attaches() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (listener, address) = bind_loopback().await?;
     let config = config(
         &temp,
@@ -307,7 +307,7 @@ async fn test_supervisor_owns_one_process_and_second_instance_attaches() -> anyh
 #[tokio::test]
 async fn test_concurrent_supervisor_starts_create_exactly_one_owner() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (listener, address) = bind_loopback().await?;
     let supervisor = Arc::new(IcmSupervisor::new(config(
         &temp,
@@ -442,7 +442,7 @@ async fn test_cancelled_start_is_fenced_by_final_stop() -> anyhow::Result<()> {
 async fn test_supervisor_rejects_unverified_legacy_pid_without_spawning_duplicate()
 -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (listener, address) = bind_loopback().await?;
     let supervisor = IcmSupervisor::new(config(
         &temp,
@@ -528,7 +528,7 @@ async fn test_supervisor_rejects_wrong_icm_version() -> anyhow::Result<()> {
     let Err(error) = supervisor.start().await else {
         anyhow::bail!("supervisor accepted an incompatible ICM version");
     };
-    assert!(error.to_string().contains("expected 0.10.61"));
+    assert!(error.to_string().contains("expected 0.11.9"));
     Ok(())
 }
 
@@ -536,7 +536,7 @@ async fn test_supervisor_rejects_wrong_icm_version() -> anyhow::Result<()> {
 #[tokio::test]
 async fn test_installation_verifier_rejects_wrong_executable_checksum() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
-    let executable = fake_icm_script(&temp, "0.10.61")?;
+    let executable = fake_icm_script(&temp, "0.11.9")?;
     let (_listener, address) = bind_loopback().await?;
     let mut config = config(
         &temp,
@@ -606,7 +606,7 @@ fn fake_short_lived_icm_script(
     let starts = temp.path().join("starts");
     let script = format!(
         "#!/bin/sh\n\
-         if [ \"$1\" = \"--version\" ]; then printf 'icm 0.10.61\\n'; exit 0; fi\n\
+         if [ \"$1\" = \"--version\" ]; then printf 'icm 0.11.9\\n'; exit 0; fi\n\
          case \" $* \" in\n\
            *\" serve \"*)\n\
              count=0\n\
@@ -645,7 +645,7 @@ fn fake_delayed_icm_script(
          if [ \"$1\" = \"--version\" ]; then\n\
            touch '{version_probe}'\n\
            while [ ! -f '{release}' ]; do sleep 0.01; done\n\
-           printf 'icm 0.10.61\\n'; exit 0\n\
+           printf 'icm 0.11.9\\n'; exit 0\n\
          fi\n\
          case \" $* \" in\n\
            *\" serve \"*) printf 'x\\n' >> '{starts}'; sleep 60 ;;\n\
@@ -685,7 +685,7 @@ fn fake_mcp_script(temp: &TempDir) -> anyhow::Result<(std::path::PathBuf, std::p
     let recall = memory_json("01HZRMCPCLI", "MCP correctness-first recall").to_string();
     let script = format!(
         "#!/bin/sh\n\
-         if [ \"$1\" = \"--version\" ]; then printf 'icm 0.10.61\\n'; exit 0; fi\n\
+         if [ \"$1\" = \"--version\" ]; then printf 'icm 0.11.9\\n'; exit 0; fi\n\
          case \" $* \" in\n\
            *\" recall \"*) printf '%s\\n' '[{recall}]'; exit 0 ;;\n\
          esac\n\
@@ -694,7 +694,7 @@ fn fake_mcp_script(temp: &TempDir) -> anyhow::Result<(std::path::PathBuf, std::p
            printf '%s\\n' \"$line\" >> '{capture}'\n\
            case \"$line\" in\n\
              *'\"method\":\"initialize\"'*)\n\
-               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{{\"name\":\"icm\",\"version\":\"0.10.34\"}}}}}}\\n' \"$next\"\n\
+               printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{{\"name\":\"icm\",\"version\":\"0.11.9\"}}}}}}\\n' \"$next\"\n\
                next=$((next + 1)) ;;\n\
              *'\"method\":\"tools/call\"'*)\n\
                printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Updated existing memory (similarity 1.00): HUMAN-TEXT-ID\"}}]}}}}\\n' \"$next\"\n\

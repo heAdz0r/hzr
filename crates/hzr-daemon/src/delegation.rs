@@ -76,7 +76,7 @@ fn read_runs(root: &Path, now: u64) -> Vec<RunView> {
             || s.run_id.len() > 128
             || !matches!(
                 s.provider.as_str(),
-                "opencode-go" | "openrouter" | "deepseek"
+                "opencode-go" | "opencode" | "openrouter" | "deepseek"
             )
             || s.model.is_empty()
             || s.model.len() > 160

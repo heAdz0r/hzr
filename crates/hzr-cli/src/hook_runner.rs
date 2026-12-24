@@ -11,7 +11,8 @@ use hzr_core::{
     FidelityPreflight, Ledger, OperationRoute, RawFidelityRequest, RawPublicEstimate,
     RawPublicEstimateRequest, SessionEconomicSummary, SessionEfficiencySummary,
     SessionEvasionSummary, fidelity_preflight_required, first_class_replacement,
-    load_pricing_catalog, price_avoided_input_tokens, privacy_identity_hash, raw_fidelity_request,
+    load_pricing_catalog_layered, price_avoided_input_tokens, privacy_identity_hash,
+    raw_fidelity_request,
 };
 // 0.9.4: HostPermissionVerdict joins the imports
 use hzr_exec::{
@@ -1906,21 +1907,22 @@ fn economic_message(
         .filter(|_| config.billing.harness == "claude_code")
         .filter(|model| *model != config.billing.model);
     let estimate =
-        load_pricing_catalog(config.billing.pricing_file.as_deref()).and_then(|catalog| {
-            let configured = || {
-                price_avoided_input_tokens(
-                    &catalog,
-                    request(config, &config.billing.model, avoided_tokens),
-                )
-            };
-            match observed {
-                Some(model) => {
-                    price_avoided_input_tokens(&catalog, request(config, model, avoided_tokens))
-                        .or_else(|_| configured())
+        load_pricing_catalog_layered(&config.data_dir, config.billing.pricing_file.as_deref())
+            .and_then(|catalog| {
+                let configured = || {
+                    price_avoided_input_tokens(
+                        &catalog,
+                        request(config, &config.billing.model, avoided_tokens),
+                    )
+                };
+                match observed {
+                    Some(model) => {
+                        price_avoided_input_tokens(&catalog, request(config, model, avoided_tokens))
+                            .or_else(|_| configured())
+                    }
+                    None => configured(),
                 }
-                None => configured(),
-            }
-        });
+            });
     let partial_note = if partial {
         " lower bound over measured operations only"
     } else {
@@ -1934,11 +1936,20 @@ fn economic_message(
             method,
             pricing_basis,
             price_table_identity,
+            stale,
+            catalog_age_days,
             ..
-        }) => format!(
-            "potential public-list value {currency} {} preliminary{partial_note} ({model}/{method}, basis={pricing_basis}, catalog={price_table_identity}; not an invoice)",
-            format_microunits(savings_microunits),
-        ),
+        }) => {
+            let stale_note = if stale {
+                catalog_age_days.map_or_else(|| ", stale".into(), |days| format!(", stale={days}d"))
+            } else {
+                String::new()
+            };
+            format!(
+                "potential public-list value {currency} {} preliminary{partial_note} ({model}/{method}, basis={pricing_basis}, catalog={price_table_identity}{stale_note}; not an invoice)",
+                format_microunits(savings_microunits),
+            )
+        }
         Err(error) => {
             format!("potential public-list value unavailable ({error}; not an invoice)")
         }

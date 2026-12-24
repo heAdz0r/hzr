@@ -50,6 +50,13 @@ pub fn ensure_running_if_installed() -> Result<Option<ServiceReport>> {
         return Ok(None);
     }
     let status = execute(ServiceCommand::Status)?;
+    if cfg!(target_os = "macos") {
+        let base = BaseDirs::new().context("cannot determine the user home directory")?;
+        let expected = launchd_definition(base.home_dir(), &service_binary()?)?;
+        if std::fs::read(&status.definition).ok().as_deref() != Some(expected.as_bytes()) {
+            return execute(ServiceCommand::Install).map(Some);
+        }
+    }
     if status.active {
         return Ok(Some(status));
     }
@@ -105,7 +112,7 @@ pub fn uninstall_owned(dry_run: bool, confirmed: bool) -> Result<Option<ServiceR
     };
     let binary = service_binary()?;
     let rendered = match manager {
-        ServiceManager::Launchd => launchd_definition(home, &binary),
+        ServiceManager::Launchd => launchd_definition(home, &binary)?,
         ServiceManager::SystemdUser => systemd_definition(home, &binary),
     };
     if existing != rendered.as_bytes() {
@@ -221,10 +228,19 @@ fn is_versioned_install(executable: &Path) -> bool {
 }
 
 fn launchd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<ServiceReport> {
+    let runtime_binary = launchd_runtime_binary(binary)?;
+    let binary_changed = if matches!(
+        action,
+        ServiceCommand::Install | ServiceCommand::Start | ServiceCommand::Restart
+    ) {
+        install_runtime_binary(binary, &runtime_binary)?
+    } else {
+        false
+    };
     let definition = home
         .join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"));
-    let rendered = launchd_definition(home, binary);
+    let rendered = launchd_definition(home, binary)?;
     let changed = install_definition(action, &definition, rendered.as_bytes())?;
     if action == ServiceCommand::Install {
         std::fs::create_dir_all(home.join("Library/Logs/HZR"))
@@ -271,10 +287,54 @@ fn launchd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<Service
         manager: ServiceManager::Launchd,
         action: action_name(action).to_owned(),
         definition,
-        binary: binary.to_path_buf(),
+        binary: runtime_binary,
         active,
-        changed,
+        changed: changed || binary_changed,
     })
+}
+
+fn launchd_runtime_binary(bundle_binary: &Path) -> Result<PathBuf> {
+    if !bundle_binary.ends_with("current/bin/hzrd") {
+        bail!("macOS service binary must use current/bin/hzrd inside an HZR installation");
+    }
+    let root = bundle_binary
+        .ancestors()
+        .nth(3)
+        .context("macOS service binary has no installation root")?;
+    Ok(root.join("service/hzrd"))
+}
+
+fn install_runtime_binary(source: &Path, target: &Path) -> Result<bool> {
+    use std::io::Write;
+
+    crate::adoption::validate_lifecycle_target(target)?;
+    let bytes = std::fs::read(source)
+        .with_context(|| format!("read bundled daemon {}", source.display()))?;
+    match std::fs::read(target) {
+        Ok(existing) if existing == bytes => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("read installed service daemon"),
+    }
+    // A symlink through `current` still has a different physical path on every upgrade.
+    // TCC keys command-line clients by that path, so keep a real executable here.
+    let parent = target.parent().context("service daemon has no directory")?;
+    std::fs::create_dir_all(parent)?;
+    crate::adoption::validate_lifecycle_target(target)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(&bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary.persist(target).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(true)
 }
 
 fn systemd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<ServiceReport> {
@@ -402,25 +462,34 @@ fn systemd_escape(value: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-fn launchd_definition(home: &Path, binary: &Path) -> String {
+fn launchd_definition(home: &Path, binary: &Path) -> Result<String> {
     let log = home.join("Library/Logs/HZR/hzrd.log");
-    format!(
+    let runtime_binary = launchd_runtime_binary(binary)?;
+    let root = binary
+        .parent()
+        .and_then(Path::parent)
+        .context("bundle root")?;
+    Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
          \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
          <plist version=\"1.0\">\n<dict>\n\
          <key>Label</key><string>{LABEL}</string>\n\
          <key>ProgramArguments</key><array><string>{}</string></array>\n\
-         <key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string></dict>\n\
+         <key>EnvironmentVariables</key><dict><key>HOME</key><string>{}</string>\n\
+         <key>HZR_ENGINES_DIR</key><string>{}</string>\n\
+         <key>HZR_VISUALIZER_DIR</key><string>{}</string></dict>\n\
          <key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n\
          <key>StandardOutPath</key><string>{}</string>\n\
          <key>StandardErrorPath</key><string>{}</string>\n\
          </dict>\n</plist>\n",
-        xml(binary),
+        xml(&runtime_binary),
         xml(home),
+        xml(&root.join("engines")),
+        xml(&root.join("share/hzr/visualizer")),
         xml(&log),
         xml(&log)
-    )
+    ))
 }
 
 fn systemd_definition(home: &Path, binary: &Path) -> String {
@@ -456,8 +525,64 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        is_versioned_install, launchd_definition, stable_service_binary, systemd_definition,
+        install_runtime_binary, is_versioned_install, launchd_definition, launchd_runtime_binary,
+        stable_service_binary, systemd_definition,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_daemon_keeps_a_physical_path_across_bundle_upgrades() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let directory = tempdir().expect("temporary installation");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let source = root.join("current/bin/hzrd");
+        let runtime = launchd_runtime_binary(&source).expect("runtime path");
+        assert_eq!(runtime, root.join("service/hzrd"));
+        for (version, bytes) in [("v1", b"first".as_slice()), ("v2", b"second".as_slice())] {
+            let release = root.join("versions").join(version);
+            fs::create_dir_all(release.join("bin")).expect("release directory");
+            fs::write(release.join("bin/hzrd"), bytes).expect("release binary");
+            if root.join("current").exists() {
+                fs::remove_file(root.join("current")).expect("remove current link");
+            }
+            symlink(release, root.join("current")).expect("current link");
+            assert!(install_runtime_binary(&source, &runtime).expect("install daemon"));
+            assert_eq!(runtime.canonicalize().expect("physical path"), runtime);
+            assert_eq!(fs::read(&runtime).expect("installed bytes"), bytes);
+            assert_eq!(
+                fs::metadata(&runtime).expect("mode").permissions().mode() & 0o777,
+                0o755
+            );
+            let inode = fs::metadata(&runtime).expect("inode").ino();
+            assert!(!install_runtime_binary(&source, &runtime).expect("idempotent install"));
+            assert_eq!(
+                fs::metadata(&runtime).expect("unchanged inode").ino(),
+                inode
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_daemon_rejects_symlink_targets_and_parents() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempdir().expect("temporary installation");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let source = root.join("source");
+        let foreign = root.join("foreign");
+        fs::write(&source, b"new").expect("source");
+        fs::write(&foreign, b"preserve").expect("foreign");
+        let target = root.join("hzrd");
+        symlink(&foreign, &target).expect("target symlink");
+        assert!(install_runtime_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&foreign).expect("foreign bytes"), b"preserve");
+        let parent = root.join("service");
+        symlink(&root, &parent).expect("parent symlink");
+        assert!(install_runtime_binary(&source, &parent.join("hzrd")).is_err());
+        assert!(launchd_runtime_binary(Path::new("/tmp/hzrd")).is_err());
+    }
 
     #[test]
     fn test_service_definitions_use_stable_current_binary() {
@@ -469,7 +594,11 @@ mod tests {
 
         assert_eq!(stable, root.join("current/bin/hzrd"));
         assert!(!stable.to_string_lossy().contains("/versions/"));
-        assert!(launchd_definition(root, &stable).contains("current/bin/hzrd"));
+        let definition = launchd_definition(root, &stable).expect("launchd definition");
+        assert!(definition.contains("service/hzrd"));
+        assert!(definition.contains("current/engines"));
+        assert!(definition.contains("current/share/hzr/visualizer"));
+        assert!(!definition.contains("current/bin/hzrd"));
         assert!(systemd_definition(root, &stable).contains("current/bin/hzrd"));
 
         let through_current = root.join("current/bin/hzr");
@@ -497,7 +626,11 @@ mod tests {
         let home = std::path::Path::new("/tmp/a & b");
         let binary = std::path::Path::new("/tmp/a & b/current/bin/hzrd");
 
-        assert!(launchd_definition(home, binary).contains("a &amp; b"));
+        assert!(
+            launchd_definition(home, binary)
+                .expect("launchd definition")
+                .contains("a &amp; b")
+        );
         assert!(systemd_definition(home, binary).contains("a & b/current/bin/hzrd"));
     }
 

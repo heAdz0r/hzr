@@ -1,9 +1,9 @@
-# HZR 0.12.2 — fork-core parity ledger
+# HZR 0.13.0 — fork-core parity ledger
 
-**Audit date:** 2026-09-03
-**Status:** HZR 0.12.2 preserves the imported command surface while improving diagnostic fidelity, effective routing and accounting. Current changes remain subject to the complete deterministic gate.
+**Audit date:** 2026-12-24
+**Status:** HZR 0.13.0 preserves the imported command surface while improving security, diagnostic fidelity, effective routing, and honest accounting. Current changes remain subject to the complete deterministic gate.
 **Import baseline:** exact `heAdz0r/rtk` worktree snapshot `0.44.1-fork.1` at HZR tag `v0.1.0`
-**Current runtime core:** HZR-owned evolvable `fork-core/rtk` `1.1.0-fork.1`, derived from that complete baseline and synced selectively with upstream `rtk-ai/rtk` v1.1.0 (Apache-2.0 `src/` only)
+**Current runtime core:** HZR-owned evolvable `fork-core/rtk` `1.4.0-fork.1`, derived from that complete baseline and synced selectively with upstream `rtk-ai/rtk` v1.4.0 (Apache-2.0 `src/` and `text/` only)
 
 This ledger distinguishes between four verifiable assertions:
 
@@ -19,7 +19,7 @@ This ledger distinguishes between four verifiable assertions:
 | Source | `https://github.com/heAdz0r/rtk.git` |
 | Branch at capture | `feat/upstream-0.42-fork.1` |
 | Source HEAD | `5f403c465cbdbe148e9ca03e0ac8e856eef0bfee` |
-| Effective version | `1.1.0-fork.1` (current engine; the `v0.1.0` import was `0.44.1-fork.1`) |
+| Effective version | `1.4.0-fork.1` (current engine; the `v0.1.0` import was `0.44.1-fork.1`) |
 | Included files | 516 existing tracked/untracked non-ignored files |
 | Recorded tracked deletions | 4 |
 | Canonical snapshot schema | `hzr-fork-snapshot-v2-tsv`, hex-encoded paths |
@@ -41,6 +41,30 @@ The 0.6.0 gate verified current engine manifest
 `be0459b8d4dde1a76dcfe836afd77fe0432cf5cb22e83845c522c4568f6a3f53`, 1,940 passed tests,
 one intentionally ignored test, a 528-file current-engine set, and the reviewed 141-warning
 inherited Clippy ratchet, whose count and recorded hash are both unchanged from 0.5.0.
+
+### 0.13.0 upstream v1.4.0 sync delta (fork-core `1.4.0-fork.1`)
+
+Selective re-implementation of upstream `rtk-ai/rtk` work between `develop@690616d` and `v1.4.0`
+(`53db0fe8254ac6589b4c7f8ff8e4d00b880a3a56`), taken strictly from the Apache-2.0 `src/` and `text/`
+trees; the BUSL-1.1 `engine/`, `proxy/`, and `plugin/` crates remain out of bounds. Full telemetry
+analysis and acceptance record:
+[`docs/PRD_HZR_0_13_0_COMPREHENSIVE_UPGRADE.md`](docs/PRD_HZR_0_13_0_COMPREHENSIVE_UPGRADE.md).
+
+- Security & corruption: line-continuation deny/ask evaluation in `permissions.rs` (including
+  nested `sh -c`), `ENV_PREFIX` regex backtracking fix (#3262) with bash-equivalence tests, and
+  `--` separator before raw command arguments in `hzr-exec` (#5127).
+- Honest accounting & zero regressions: `E1` limited to quoted command names, safe `export`/`cd`/
+  `umask` prefix unwrapping, `tracking.rs` preserving `Optimized` on legitimately rewritten
+  commands, Tier-3 parse-failure `track_passthrough` (#3339), empty-success 0-byte invariant, and
+  `rgai`/`read_head` never-worse guards.
+- Fidelity & filters: `git show` bare blob/`^{blob}` (#4823), local-only plain `git branch`,
+  `git status` filename fix, `pnpm` update-notifier-only box stripping, `make.toml`
+  `tail_lines = 50`, `jj.toml` `exclude_command`, Vitest 5 follow-up + RAII temp cleanup +
+  leading-only `run`, `cargo +toolchain`/global flags/aliases/`--`/`cargo install` ANSI/`nextest`
+  retries, CRLF JSON parser offset fix, `log` unclassified lines (#5282), BusyBox/BSD `grep`
+  fallback (#5192), and global-flag `run_fallback`.
+- Clippy ratchet: warning count unchanged at **134** (updated line-shifted baseline hash
+  `1e0f1f11cb5b8e98f09f5833f57c38980e0d422d56192f67377a0581ba269380`).
 
 ### 1.1.0 upstream v1.1.0 sync delta (fork-core `1.1.0-fork.1`)
 

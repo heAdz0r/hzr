@@ -10,8 +10,8 @@ use hzr_core::{
     FidelityBudget, FidelityPreflight, Ledger, LedgerRecord, ProjectOperationRoute,
     ProjectOperationSummary, ProviderEconomicReceipt, ProviderReceiptRecordResult,
     RawFidelityReason, RawFidelityRequest, RawPublicEstimateRequest, first_class_replacement,
-    load_pricing_catalog, locked_engines, price_avoided_input_tokens, privacy_identity_hash,
-    raw_fidelity_request, validate_receipt,
+    load_pricing_catalog_layered, locked_engines, price_avoided_input_tokens,
+    privacy_identity_hash, raw_fidelity_request, validate_receipt,
 };
 use hzr_exec::{
     AccountingDrainStatus, AccountingIncomplete, CanonicalCommand, CaptureConfig, CaptureOverflow,
@@ -692,7 +692,9 @@ fn price_last_session(
     if !config.billing.public_estimate_enabled {
         return session;
     }
-    let Ok(catalog) = load_pricing_catalog(config.billing.pricing_file.as_deref()) else {
+    let Ok(catalog) =
+        load_pricing_catalog_layered(&config.data_dir, config.billing.pricing_file.as_deref())
+    else {
         return session;
     };
     session.raw_public_estimate = price_avoided_input_tokens(
@@ -810,7 +812,8 @@ fn dashboard_session_roi(
     // always. The dashboard then said "Unavailable" about a catalog that has the
     // selected model in it. The estimate is now priced and labelled with what is
     // missing, which is what "preliminary" was always meant to carry.
-    let catalog = load_pricing_catalog(config.billing.pricing_file.as_deref());
+    let catalog =
+        load_pricing_catalog_layered(&config.data_dir, config.billing.pricing_file.as_deref());
     if let Ok(catalog) = &catalog {
         response.catalog_identity = Some(catalog.identity.clone());
     }
@@ -3665,7 +3668,10 @@ pub async fn provider_receipt(
     receipt.project_path = receipt_workspace(&state, &receipt.project_path)?;
     receipt.source = "user_supplied".into();
     let (catalog, pricing_unavailable_reason) = if receipt.enable_public_estimate {
-        match load_pricing_catalog(state.config.billing.pricing_file.as_deref()) {
+        match load_pricing_catalog_layered(
+            &state.config.data_dir,
+            state.config.billing.pricing_file.as_deref(),
+        ) {
             Ok(catalog) => (Some(catalog), None),
             Err(error) => (None, Some(error.to_string())),
         }

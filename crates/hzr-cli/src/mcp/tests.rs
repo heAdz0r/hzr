@@ -613,6 +613,9 @@ fn acceptance_gate_typed_outputs_with_every_optional_field_conform() {
                     }),
                     record(hzr_memory::MemorySource::Manual),
                 ],
+                truncated: false,
+                omitted_ids: Vec::new(),
+                estimated_tokens: 0,
             }),
         ),
         (

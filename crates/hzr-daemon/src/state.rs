@@ -632,7 +632,7 @@ mod tests {
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'icm 0.10.61'; exit 0; fi\nprintf 'x\\n' >> '{}'\nexec sleep 60\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'icm 0.11.9'; exit 0; fi\nprintf 'x\\n' >> '{}'\nexec sleep 60\n",
                 starts.display(),
             ),
         )?;
@@ -730,7 +730,7 @@ mod tests {
         let starts = temp.path().join("starts");
         let script = format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"--version\" ]; then printf 'icm 0.10.61\\n'; exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then printf 'icm 0.11.9\\n'; exit 0; fi\n\
              case \" $* \" in\n\
                *\" serve \"*) printf 'x\\n' >> '{starts}'; sleep 0.03 ;;\n\
                *) printf 'unexpected arguments\\n' >&2; exit 2 ;;\n\

@@ -9,7 +9,8 @@ use hzr_agent::{IntegrationLayout, PROJECT_INSTRUCTIONS_BUDGET_BYTES, PreflightE
 use hzr_codec::ResponseCodecCoverageState;
 use hzr_core::{
     Config, DEFAULT_FIDELITY_OPERATION_ALLOWANCE, DEFAULT_FIDELITY_TOKEN_ALLOWANCE, Ledger,
-    RawPublicEstimateRequest, load_pricing_catalog, locked_engines, price_avoided_input_tokens,
+    RawPublicEstimateRequest, load_pricing_catalog_layered, locked_engines,
+    price_avoided_input_tokens,
 };
 use hzr_index::{
     Deadlines, IndexGeneration, IndexMigrationOutcome, IndexPlacement, IndexStatus, Workspace,
@@ -273,7 +274,10 @@ fn billing_pricing_check(config: &Config) -> DoctorCheck {
             "public pricing estimate is disabled; receipt-reported amounts remain independent",
         );
     }
-    let catalog = match load_pricing_catalog(config.billing.pricing_file.as_deref()) {
+    let catalog = match load_pricing_catalog_layered(
+        &config.data_dir,
+        config.billing.pricing_file.as_deref(),
+    ) {
         Ok(catalog) => catalog,
         Err(error) => {
             return check(
@@ -297,6 +301,27 @@ fn billing_pricing_check(config: &Config) -> DoctorCheck {
             avoided_tokens: 1,
         },
     ) {
+        Ok(estimate) if estimate.stale => {
+            // 0.13.0: устаревание справочника цен больше не ломает `doctor.healthy`,
+            // а выдаёт предупреждение с командой обновления каталога.
+            let age_note = estimate
+                .catalog_age_days
+                .map_or_else(|| "stale".into(), |days| format!("stale ({days} days old)"));
+            check(
+                "billing_pricing",
+                CheckStatus::Warning,
+                format!(
+                    "selection resolves to {}/{}/{}/{} {} via {} catalog {}; run `hzr billing update` or `hzr billing catalog --json` to refresh",
+                    estimate.harness,
+                    estimate.provider,
+                    estimate.model,
+                    estimate.method,
+                    estimate.currency,
+                    age_note,
+                    estimate.price_table_identity
+                ),
+            )
+        }
         Ok(estimate) => check(
             "billing_pricing",
             CheckStatus::Pass,
@@ -856,12 +881,42 @@ pub async fn reconcile_fleet_contracts(
                 continue;
             }
         };
+        let is_claude_scratch = registration
+            .root
+            .to_string_lossy()
+            .contains("/Claude/scratch-workspaces/");
+        if is_claude_scratch {
+            // 0.13.0: временные scratch-каталоги Claude Desktop исключаются из fleet tracking.
+            let reason = format!(
+                "ephemeral Claude scratch workspace {} is excluded from fleet tracking",
+                registration.root.display()
+            );
+            prune_registration(config, registration, reason, None, dry_run, &mut report);
+            continue;
+        }
         if verified.identity.root != registration.root
             || verified.identity.repository_id != registration.repository_id
             || verified.identity.worktree_id != registration.worktree_id
             || verified.identity.git_common_dir.is_some() != registration.git_backed
             || verified.identity.linked_worktree != registration.linked_worktree
         {
+            // 0.13.0: если сам путь не изменился (`verified.identity.root == registration.root`),
+            // а изменилась лишь git-идентичность (например, в каталоге выполнили `git init`),
+            // безопасно обновляем регистрацию при `!dry_run`. Подмену пути по-прежнему отклоняем.
+            if !dry_run
+                && verified.identity.root == registration.root
+                && !registration.git_backed
+                && verified.identity.git_common_dir.is_some()
+            {
+                let reason = format!(
+                    "workspace {} became git-backed; replaced pre-git registration with canonical identity",
+                    registration.root.display()
+                );
+                if verified.register().is_ok() {
+                    prune_registration(config, registration, reason, None, false, &mut report);
+                    continue;
+                }
+            }
             report.workspace_errors.push(FleetWorkspaceError {
                 workspace: registration.root,
                 error: "registered workspace identity no longer matches canonical discovery; run `hzr init --if-needed` from the real workspace before fleet reconciliation".to_owned(),
@@ -1101,6 +1156,16 @@ fn reconcile_stale_registration(
 ) {
     let parent_present = registration.root.parent().is_some_and(Path::is_dir);
     let root_exists = registration.root.exists();
+    if !root_exists && hzr_index::is_ephemeral_temp_path(&registration.root) {
+        // 0.13.0: удалённые временные каталоги (/private/var/folders, /tmp, scratch-workspaces)
+        // не являются отмонтированными томами и должны очищаться при fleet reconciliation.
+        let reason = format!(
+            "ephemeral temporary root {} no longer exists",
+            registration.root.display()
+        );
+        prune_registration(config, registration, reason, None, dry_run, report);
+        return;
+    }
     if !parent_present || root_exists {
         report.workspace_errors.push(FleetWorkspaceError {
             workspace: registration.root,
@@ -3994,7 +4059,7 @@ mod tests {
 
         let result = billing_pricing_check(&config);
 
-        assert_eq!(result.status, CheckStatus::Error);
+        assert_eq!(result.status, CheckStatus::Warning);
         assert!(result.detail.contains("stale"));
         assert!(result.detail.contains("hzr billing catalog --json"));
     }

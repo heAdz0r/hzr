@@ -15,12 +15,14 @@ pub use accounting_coverage::{
     FORK_PRODUCER_PENDING_GRACE_SECS,
 };
 pub use billing::{
-    BUILTIN_PRICING_CATALOG_IDENTITY, BillingError, EconomicAmount, EconomicScopeSummary,
-    PricingCatalog, PricingEntry, ProviderEconomicReceipt, ProviderReceiptRecordResult,
-    ProviderTokenUsage, PublicEstimate, RawPublicEstimate, RawPublicEstimateRequest,
-    ReceiptProvenance, SessionEconomicSummary, SingleUsagePrice, SingleUsageRequest, TokenRates,
-    builtin_pricing_catalog, load_pricing_catalog, price_avoided_input_tokens, price_receipt,
-    price_single_usage, receipt_payload_hash, validate_receipt,
+    BUILTIN_PRICING_CATALOG_IDENTITY, BillingError, CatalogFreshness, EconomicAmount,
+    EconomicScopeSummary, PricingCatalog, PricingEntry, ProviderEconomicReceipt,
+    ProviderReceiptRecordResult, ProviderTokenUsage, PublicEstimate, RawPublicEstimate,
+    RawPublicEstimateRequest, ReceiptProvenance, SessionEconomicSummary, SingleUsagePrice,
+    SingleUsageRequest, TokenRates, UpcomingExpiration, builtin_pricing_catalog, catalog_freshness,
+    catalog_freshness_at, load_pricing_catalog, load_pricing_catalog_layered,
+    local_updated_catalog_path, price_avoided_input_tokens, price_receipt, price_single_usage,
+    receipt_payload_hash, validate_catalog_json, validate_receipt,
 };
 pub use bounded_file::{BoundedFileError, read_bounded_regular_file};
 pub use budget::{BudgetPlanner, FusionInput};
@@ -49,15 +51,15 @@ pub use ledger::{
     EfficiencyCommandSummary, EfficiencyOperationSummary, EfficiencySummary, EvasionClassSummary,
     EvasionSummary, FidelityAllowance, FidelitySessionUsage, FleetDimension, FleetMetrics,
     FleetOperationGroup, FleetProject, FleetStatsQuery, FleetStatsSnapshot,
-    HostVisibleEfficiencySummary, Ledger, LedgerError, LedgerRecord, LedgerSummary,
-    LegacyEfficiencyMigration, LegacyEfficiencySource, OperationAttribution, OperationContext,
-    OperationFamilySummary, OperationModeSummary, PolicyEvent, PolicyEventSummary, PriceTable,
-    PrivacyPseudonymizer, PrivacySafeFidelityOperation, PrivacySafeOperationKey,
-    ProjectActivitySummary, ProjectCommandBreakdown, ProjectOperationRoute,
-    ProjectOperationSummary, RERUN_DETECTION_WINDOW_OPERATIONS, ReadPipelineSummary,
-    SessionEfficiencySummary, SessionEvasionSummary, StatsCollection, StatsQuery, StatsSnapshot,
-    discover_legacy_rtk_history, inspect_legacy_efficiency, privacy_identity_hash,
-    privacy_keyed_identity_hash,
+    HostVisibleEfficiencySummary, Ledger, LedgerCompactionReport, LedgerError, LedgerRecord,
+    LedgerSummary, LegacyEfficiencyMigration, LegacyEfficiencySource, OperationAttribution,
+    OperationContext, OperationFamilySummary, OperationModeSummary, PolicyEvent,
+    PolicyEventSummary, PriceTable, PrivacyPseudonymizer, PrivacySafeFidelityOperation,
+    PrivacySafeOperationKey, ProjectActivitySummary, ProjectCommandBreakdown,
+    ProjectOperationRoute, ProjectOperationSummary, RERUN_DETECTION_WINDOW_OPERATIONS,
+    ReadPipelineSummary, SessionEfficiencySummary, SessionEvasionSummary, StatsCollection,
+    StatsQuery, StatsSnapshot, discover_legacy_rtk_history, inspect_legacy_efficiency,
+    privacy_identity_hash, privacy_keyed_identity_hash,
 };
 pub use operation::{
     FidelityBudget, FidelityPreflight, OperationChannel, OperationClassification,

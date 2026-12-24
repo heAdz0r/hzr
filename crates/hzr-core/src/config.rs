@@ -319,7 +319,7 @@ impl DelegationConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if !matches!(
             self.provider.as_str(),
-            "opencode-go" | "openrouter" | "deepseek"
+            "opencode-go" | "opencode" | "openrouter" | "deepseek"
         ) || self.model.is_empty()
             || self.model.len() > 160
             || !self
@@ -600,7 +600,10 @@ impl Default for EngineConfig {
             strict_versions: true,
             auto_start_icm: true,
             icm_embeddings: false,
-            auto_index: true,
+            // 0.13.0: индексация grepai по умолчанию on-demand — без фонового роста
+            // неиспользуемых векторных индексов на гигабайты; включается явно через auto_index = true
+            // или `hzr index init`.
+            auto_index: false,
             grepai_watcher_limit: 8,
             grepai_watcher_idle_ttl_seconds: 15 * 60,
             grepai_watcher_sweep_seconds: 30,

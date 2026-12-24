@@ -4,6 +4,92 @@ All notable HZR changes are documented here. HZR follows semantic versioning whi
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+### Security
+
+- Closed the line-continuation deny/ask permission bypass (`D=1 \<NL>a1=x git push`
+  and nested `sh -c` continuations) in `fork-core/rtk`.
+- Fixed `ENV_PREFIX` regex backtracking (#3262) that could rewrite literal text
+  inside quoted variable assignments.
+- Added `--` before raw command strings passed to `rewrite-plan` (#5127) in
+  `hzr-exec`.
+- Upgraded bundled ICM from `0.10.61` to `0.11.9`, bringing upstream `0.11.8`
+  per-project DB boundary and redirect security fixes alongside recall v2.
+
+### Added
+
+- Built-in pricing catalog `hzr-public-api-pricing-2026-12-24-v1` (119 entries,
+  90-day freshness) with late-2026 OpenAI (`gpt-6.3-astra`, `gpt-6.2-*`),
+  Anthropic (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-fable-5-2`,
+  `claude-mythos-5-2`), Google (`gemini-4-carbon/neon/hydrogen`,
+  `gemini-3.5-flash-lite`, plus automatic 2027-01-01 `gemini-3.7/3.8-flash`
+  rollover rows), Qwen (`qwen4-max`, `qwen3.8/3.7-flash` CNY & Intl USD),
+  DeepSeek (`DeepSeek-V4.1-Flash-1214`), Mistral (`magistral-*`), and delegation
+  providers (`glm-5.4`/`5.3`, `kimi-k3`/`k3.1-pro`, `minimax-m4`).
+- `hzr billing update` for opt-in local catalog refreshes and layered catalog
+  loading; non-overlapping date-windowed pricing entries, case-insensitive model
+  matching, and OpenAI 30m/12h cache-write TTL fields.
+- `opencode` Console PAYG delegation preset (`https://opencode.ai/inference/openai/v1`).
+- Hard token budget for `memory_recall` (default `4000`, hard max `16000`) with
+  `--max-tokens` in CLI, `max_tokens` in MCP, and explicit `truncated` /
+  `omitted_ids` recovery hints.
+- `hzr index gc [--older-than DAYS] [--apply]` for reclaiming stale, orphaned,
+  and ephemeral `grepai` workspace indexes, plus `Ledger::compact()` wired into
+  `hzr doctor --fix`.
+- Selective upstream RTK `v1.2.0–v1.4.0` sync (`fork-core 1.4.0-fork.1`,
+  Apache-2.0 `src/` only): `cargo +toolchain`/global flags/aliases/`--`/`nextest`
+  retries/`cargo install` ANSI, `git show` bare blobs/`^{blob}` (#4823),
+  local-only plain `git branch`, `git status` filename fix, `pnpm` update-box-only
+  stripping, `make.toml` `tail_lines = 50`, `jj.toml` `exclude_command`,
+  Vitest 5 follow-up & leading-only `run`, CRLF JSON parser fix, `log`
+  unclassified lines (#5282), BusyBox/BSD `grep` fallback (#5192), and
+  global-flag `run_fallback`.
+- Expanded `PostToolUse` `updatedToolOutput` support for `cargo test` flags with
+  preserved warnings, `bun test`, `vitest`, `pytest`, `go test`, `git diff`, and
+  `rg`/`grep`, with bounded 24h recovery file cleanup.
+
+### Changed
+
+- `engines.auto_index` now defaults to `false` (on-demand `grepai` indexing);
+  ephemeral paths (`/tmp`, `/var/folders`, `Claude/scratch-workspaces`) are
+  skipped on SessionStart and pruned during `fleet_reconcile`, and
+  `.claude/worktrees/*` no longer auto-duplicate large indexes.
+- Stale pricing catalogs now emit `CheckStatus::Warning` in `hzr doctor`
+  (preserving `healthy = true`) and tag estimates as `stale` instead of failing
+  closed every 30 days.
+- Migrated `opencode-go` delegation endpoint to
+  `https://opencode.ai/inference/go/openai/v1` and raised default worker limits
+  to `131072` context / `16384` max output tokens.
+- Normalized `hzr.sqlite` `project_scope_hashes` into `project_scopes` with
+  `WAL` autocheckpoint and 5s `busy_timeout`, and tightened `runtime/exec-jobs`
+  to O(1) cached capacity checks (`1000` records / `128 MiB`) with fast
+  `.running`-marker startup and periodic background compaction.
+
+### Fixed
+
+- Fixed false `E1` evasion on normal quoted arguments (`rg -n "..."`,
+  `sed -n '...'`), false bypass/zeroed savings on legitimately filtered `E5`
+  commands (`export`/`cd`/`umask` chains), and `unknown` `replacement_capability`
+  on bypassed commands with concrete evidence.
+- Fixed Tier-3 parse-failure accounting in `vitest`, `pnpm`, and `playwright`
+  (#3339) and eliminated output-growth regressions on empty-success commands,
+  `search`, and `read_head`.
+- Fixed `native Read`/`Edit`/`Write` PostToolUse telemetry overcounting and
+  added a bounded 80ms retry on transient daemon rewrite errors.
+- Preserved Unix file mode bits and directory fsync in `atomic_write`.
+- Fixed 10+ memory leaks, zombie child process leaks, and concurrency races
+  across `hzr-daemon` (`agent_observer`, `ledger_writer`, `exec_jobs`,
+  `read_cost`, cooperative `accounting_sweeper` shutdown), `hzr-memory`
+  (`client`, `installation`, `supervisor`), `hzr-index` (`coordinator`, `watch`,
+  `process`, `registry`), and `integrations/caveman-code/bridge.mjs`.
+- On macOS, the user service runs a real, atomically updated `service/hzrd` file
+  outside versioned release directories. The previous `current/bin/hzrd` symlink
+  resolved to a new executable path on each upgrade, accumulating `hzrd` entries
+  in Privacy & Security > Files and Folders. Engines and visualizer assets still
+  follow `current`. This fixes path churn; ad-hoc signatures remain build-specific
+  and macOS may require renewed consent after a binary update.
+
 ## [0.12.2] - 2026-11-05
 
 ### Fixed
