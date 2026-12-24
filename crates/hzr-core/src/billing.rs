@@ -425,19 +425,20 @@ pub fn load_pricing_catalog_layered(
 ) -> Result<PricingCatalog, BillingError> {
     let mut catalog = builtin_pricing_catalog()?;
     let local_path = local_updated_catalog_path(data_dir);
-    if std::fs::symlink_metadata(&local_path).is_ok()
-        && let Ok(bytes) = read_pricing_override(&local_path)
-        && let Ok(mut local_catalog) = serde_json::from_slice::<PricingCatalog>(&bytes)
-    {
-        normalize_catalog_entries(&mut local_catalog);
-        let is_not_older = date_to_unix_days(&local_catalog.retrieved_at)
-            .zip(date_to_unix_days(&catalog.retrieved_at))
-            .is_some_and(|(local_days, builtin_days)| local_days >= builtin_days);
-        if is_not_older
-            && validate_catalog(&local_catalog).is_ok()
-            && let Ok(merged) = merge_catalog_layer(catalog.clone(), local_catalog, &bytes)
-        {
-            catalog = merged;
+    if std::fs::symlink_metadata(&local_path).is_ok() {
+        if let Ok(bytes) = read_pricing_override(&local_path) {
+            if let Ok(mut local_catalog) = serde_json::from_slice::<PricingCatalog>(&bytes) {
+                normalize_catalog_entries(&mut local_catalog);
+                let is_not_older = date_to_unix_days(&local_catalog.retrieved_at)
+                    .zip(date_to_unix_days(&catalog.retrieved_at))
+                    .is_some_and(|(local_days, builtin_days)| local_days >= builtin_days);
+                if is_not_older && validate_catalog(&local_catalog).is_ok() {
+                    if let Ok(merged) = merge_catalog_layer(catalog.clone(), local_catalog, &bytes)
+                    {
+                        catalog = merged;
+                    }
+                }
+            }
         }
     }
     let Some(path) = user_override else {
@@ -1049,8 +1050,8 @@ fn find_entry_at<'a>(
                 entry.version
             )));
         };
-        if let Some(expiry_days) = valid_until_days
-            && current_days > expiry_days
+        if let Some(expiry_days) =
+            valid_until_days.filter(|&expiry_days| current_days > expiry_days)
         {
             expired.push((entry, expiry_days));
         } else if current_days < effective_days {
