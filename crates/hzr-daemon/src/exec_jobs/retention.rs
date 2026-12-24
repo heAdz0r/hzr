@@ -36,6 +36,11 @@ impl UsageCache {
     }
 }
 
+/// Окно «racily clean» (как в Git): если `mtime` каталога свежее 50 мс относительно текущего
+/// времени, внешняя правка (например, создание симлинка в тесте на Linux `ext4` с тиком ~4 мс)
+/// могла попасть в тот же тик ФС без изменения `mtime`/`ctime`, поэтому кэшу доверять нельзя.
+const RACY_FS_WINDOW: Duration = Duration::from_millis(50);
+
 impl ExecJobs {
     /// Инициализирует или обновляет кэш объёма диска однократным проходом по каталогу.
     pub(super) fn refresh_usage_cache(&self) -> io::Result<()> {
@@ -117,8 +122,14 @@ impl ExecJobs {
         let reserved = (active_count as u64 + 1).saturating_mul(MAX_RECORD_BYTES);
         let mut cache = self.lock_cache();
         let current_stamp = dir_stamp(&self.directory);
-        // Быстрый путь O(1): каталог не менялся извне и кэш подтверждает наличие квоты.
+        let not_racily_clean = current_stamp.is_some_and(|stamp| {
+            SystemTime::now()
+                .duration_since(stamp.modified())
+                .is_ok_and(|age| age >= RACY_FS_WINDOW)
+        });
+        // Быстрый путь O(1): каталог не менялся извне, прошёл окно racily-clean и квота свободна.
         if cache.valid
+            && not_racily_clean
             && cache.dir_stamp.is_some()
             && cache.dir_stamp == current_stamp
             && cache.fits(reserved)

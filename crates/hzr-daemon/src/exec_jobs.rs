@@ -52,6 +52,12 @@ pub(super) struct DirStamp {
     ctime_nsec: i64,
 }
 
+impl DirStamp {
+    pub(super) fn modified(self) -> SystemTime {
+        self.modified
+    }
+}
+
 /// Кэш объёма хранилища `exec-jobs` в памяти для O(1)-проверки квоты на каждом `hzr exec run`.
 #[derive(Default)]
 pub(super) struct UsageCache {
