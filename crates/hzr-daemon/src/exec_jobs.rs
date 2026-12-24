@@ -287,7 +287,12 @@ impl ExecJobs {
         #[cfg(unix)]
         fs::File::open(&self.directory)?.sync_all()?;
         if cache.valid {
-            if cache.dir_stamp.is_some() && cache.dir_stamp == before_stamp {
+            // Требуем проверку окна racily-clean, как в `reserve_record_capacity`:
+            // иначе запись может «благословить» внешнее изменение в том же тике ФС.
+            if retention::stamp_not_racily_clean(before_stamp)
+                && cache.dir_stamp.is_some()
+                && cache.dir_stamp == before_stamp
+            {
                 if old_len.is_none() {
                     cache.record_count = cache.record_count.saturating_add(1);
                 }
@@ -297,7 +302,7 @@ impl ExecJobs {
                     .saturating_add(new_len);
                 cache.dir_stamp = dir_stamp(&self.directory);
             } else {
-                // Если каталог менялся извне до записи, сбрасываем кэш до следующего пересканирования.
+                // Если каталог менялся извне или попал в окно racily-clean, сбрасываем кэш.
                 cache.valid = false;
             }
         }

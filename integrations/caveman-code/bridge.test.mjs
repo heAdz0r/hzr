@@ -623,3 +623,27 @@ test("preflight keeps delegating when grepai is degraded", async () => {
     /fork-core is not ready/,
   );
 });
+
+// Проверка лимита stdin по точным байтам UTF-8 (многобайтовые символы не должны обходить лимит).
+test("readBoundedStdin enforces exact UTF-8 byte limit on multi-byte input", async () => {
+  const { Readable } = await import("node:stream");
+  const { readBoundedStdin } = await import("./bridge.mjs");
+
+  // 6 символов "界" = 6 единиц UTF-16, 18 байт UTF-8 (в пределах лимита 20 байт).
+  const within = Readable.from(["界".repeat(3), "界".repeat(3)]);
+  assert.equal(await readBoundedStdin(within, 20), "界".repeat(6));
+
+  // 10 символов "界" = 10 единиц UTF-16 (< 20 по .length), но 30 байт UTF-8 (> 20 байт).
+  const oversizedCjk = Readable.from(["界".repeat(5), "界".repeat(5)]);
+  await assert.rejects(
+    () => readBoundedStdin(oversizedCjk, 20),
+    /bridge request is too large/,
+  );
+
+  // 6 эмодзи "🚀" = 12 единиц UTF-16 (< 20), но 24 байта UTF-8 (> 20 байт).
+  const oversizedEmoji = Readable.from(["🚀".repeat(6)]);
+  await assert.rejects(
+    () => readBoundedStdin(oversizedEmoji, 20),
+    /bridge request is too large/,
+  );
+});

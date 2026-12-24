@@ -47,7 +47,6 @@ pub fn run_vue_tsc(args: &[String], verbose: u8, skip_env: bool) -> Result<()> {
     )
 }
 
-
 fn run_tsc_like(
     mut cmd: Command,
     tool_name: &str,
@@ -63,7 +62,9 @@ fn run_tsc_like(
         eprintln!("Running: {} {}", tool_name, args.join(" "));
     }
 
-    let output = cmd.output_relayed().with_context(|| error_context.to_string())?;
+    let output = cmd
+        .output_relayed()
+        .with_context(|| error_context.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let raw = crate::utils::make_raw(&stdout, &stderr);
@@ -80,7 +81,7 @@ fn run_tsc_like(
     // tsc reports position-less global errors (bad tsconfig, missing lib) that
     // the per-file grouping cannot see; exit code is the only signal left.
     let filtered = crate::guard::guard_exit(&raw, exit_code, "tsc", &filtered);
-    let shown = crate::guard::never_worse(&raw, &filtered);
+    let shown = crate::guard::never_worse_for_exit(&raw, &filtered, exit_code);
     if let Some(hint) = crate::tee::tee_and_hint(&raw, "tsc", exit_code) {
         // upstream sync: tee
         println!("{}\n{}", shown, hint);
@@ -135,11 +136,23 @@ pub(crate) fn filter_tsc_output(output: &str) -> String {
         let parsed = TSC_ERROR
             .captures(line)
             .or_else(|| TSC_PRETTY.captures(line))
-            .map(|caps| (caps[1].to_string(), caps[2].parse().unwrap_or(0), caps[5].to_string(), caps[6].to_string()))
+            .map(|caps| {
+                (
+                    caps[1].to_string(),
+                    caps[2].parse().unwrap_or(0),
+                    caps[5].to_string(),
+                    caps[6].to_string(),
+                )
+            })
             .or_else(|| {
-                TSC_GLOBAL
-                    .captures(line)
-                    .map(|caps| ("(global)".to_string(), 0, caps[2].to_string(), caps[3].to_string()))
+                TSC_GLOBAL.captures(line).map(|caps| {
+                    (
+                        "(global)".to_string(),
+                        0,
+                        caps[2].to_string(),
+                        caps[3].to_string(),
+                    )
+                })
             });
         if let Some((file, line_no, code, message)) = parsed {
             let mut err = TsError {
@@ -157,7 +170,9 @@ pub(crate) fn filter_tsc_output(output: &str) -> String {
                 let next = lines[i];
                 let starts_diag = TSC_ERROR.is_match(next) || TSC_PRETTY.is_match(next);
                 if next.trim().is_empty() || starts_diag {
-                    if next.trim().is_empty() && lines.get(i + 1).is_some_and(|l| PRETTY_FRAME.is_match(l)) {
+                    if next.trim().is_empty()
+                        && lines.get(i + 1).is_some_and(|l| PRETTY_FRAME.is_match(l))
+                    {
                         i += 1;
                         continue;
                     }
@@ -259,9 +274,15 @@ error TS5023: Unknown compiler option 'bogusOpt'.\n\n\
 Found 2 errors in the same file, starting at: a.ts\x1b[90m:1\x1b[0m\n";
         let out = filter_tsc_output(pretty);
         assert!(out.starts_with("TypeScript: 2 errors in 2 files"), "{out}");
-        assert!(out.contains("L1: TS2322 Type 'string' is not assignable"), "{out}");
+        assert!(
+            out.contains("L1: TS2322 Type 'string' is not assignable"),
+            "{out}"
+        );
         assert!(out.contains("(global) (1 errors)"), "{out}");
-        assert!(out.contains("TS5023 Unknown compiler option 'bogusOpt'."), "{out}");
+        assert!(
+            out.contains("TS5023 Unknown compiler option 'bogusOpt'."),
+            "{out}"
+        );
         assert!(!out.contains("const a"), "code frame leaked: {out}");
         assert!(!out.contains('\u{1b}'), "{out}");
     }

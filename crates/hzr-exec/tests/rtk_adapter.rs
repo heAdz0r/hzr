@@ -72,6 +72,9 @@ if test "${{1:-}}" = rewrite-plan; then
 fi
 if test "${{1:-}}" = proxy; then
   shift
+  if test "${{1:-}}" = --; then
+    shift
+  fi
   "$@"
   exit $?
 fi
@@ -778,7 +781,9 @@ async fn test_proxy_route_never_hides_a_shell_command_inside_dash_c() -> Result<
     };
 
     let plain = script("rm -f build/out.txt").await?;
-    assert!(plain.ends_with(" proxy rm -f build/out.txt"), "{plain}");
+    assert!(plain.ends_with(" proxy -- rm -f build/out.txt"), "{plain}");
+    let leading_dash = script("--help").await?;
+    assert!(leading_dash.ends_with("\n--help"), "{leading_dash}");
     let compound = script("cd build && rm -rf 'old dir'").await?;
     assert!(
         compound.ends_with("\ncd build && rm -rf 'old dir'"),

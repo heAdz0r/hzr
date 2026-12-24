@@ -15,7 +15,7 @@ use tokio::process::Command;
 
 use crate::{CanonicalCommand, ExecError, RewriteDecision, RewriteSource};
 
-pub const PINNED_RTK_VERSION: &str = "1.4.0-fork.1"; // 0.13.0: синхронизация с upstream RTK v1.4.0
+pub const PINNED_RTK_VERSION: &str = "1.4.0-fork.2"; // 0.13.1: оптимизации фильтров и фиксы безопасности форк-движка
 pub use hzr_engine_contract::INTERNAL_EVASION_ENV;
 /// 0.11.2: the pinned engine the `rtk` shim execs; set by the managed shell prelude.
 pub const RTK_SHIM_BINARY_ENV: &str = "HZR_FORK_CORE_BINARY";
@@ -1044,9 +1044,11 @@ impl PinnedRtkAdapter {
                 })?;
         let invocation = match proxied {
             Ok(words) => {
-                let mut argv = Vec::with_capacity(words.len() + 2);
+                // Разделитель `--` защищает передаваемые аргументы от перехвата флагами clap.
+                let mut argv = Vec::with_capacity(words.len() + 3);
                 argv.push(binary.to_owned());
                 argv.push("proxy".to_owned());
+                argv.push("--".to_owned());
                 argv.extend(words);
                 render_argv(&argv)
             }
@@ -1357,7 +1359,11 @@ fn shell_proxy_words(_shell: &str, command: &str) -> Option<Vec<String>> {
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || "_+-./:=,@%".contains(ch))
     });
-    if !plain || program.contains('=') || SHELL_ONLY_WORDS.contains(&program) {
+    if !plain
+        || program.starts_with('-')
+        || program.contains('=')
+        || SHELL_ONLY_WORDS.contains(&program)
+    {
         return None;
     }
     Some(words.into_iter().map(str::to_owned).collect())

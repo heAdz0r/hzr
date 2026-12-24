@@ -37,7 +37,7 @@ struct PackageResult {
     build_failed: bool,        // 0.10.0: compile failure of this package
     build_errors: Vec<String>, // 0.10.0: compiler lines from build-output events
     failed_tests: Vec<(String, Vec<String>)>, // (test_name, output_lines)
-    package_failed: bool,             // 0.10.0: timeout, signal or panic outside a test
+    package_failed: bool,      // 0.10.0: timeout, signal or panic outside a test
     package_fail_output: Vec<String>, // 0.10.0: package-level output preceding that fail
 }
 
@@ -82,29 +82,45 @@ pub fn run_test(args: &[String], verbose: u8) -> Result<()> {
     } else {
         raw.clone()
     };
-    let filtered = crate::guard::guard_exit(&raw, exit_code, "go test", &summary);
+    let mut filtered = crate::guard::guard_exit(&raw, exit_code, "go test", &summary);
     // 0.11.2: the caller ran `go test`, not `go test -json`; the counterfactual is the plain
     // text go prints without -json, rebuilt from the events' Output fields.
     let baseline = if inject_json {
         let verbose_run = args.iter().any(|a| a == "-v" || a.starts_with("-v=")); // 0.11.2
-        crate::utils::make_raw(plain_go_test_text(&stdout, verbose_run), &stderr) // 0.11.2
+        crate::utils::make_raw(plain_go_test_text(&stdout, verbose_run), &stderr)
+    // 0.11.2
     } else {
         raw.clone() // 0.11.2
     };
 
-    let hint = crate::tee::tee_and_hint(&raw, "go_test", exit_code);
-    // 0.10.0: NDJSON that rtk injected is not the caller's machine protocol, and its test
-    // output words are not a failure signal (guard_exit owns the exit verdict). The plain
-    // guard returned all of it — 5.4 MB on a red Go 1.26 module.
-    let shown = if inject_json {
-        crate::runner::emit_guarded_rendered(&filtered, hint.as_deref(), &baseline) // 0.11.2: never worse than plain go test
-    } else {
-        crate::runner::emit_guarded(&filtered, hint.as_deref(), &raw)
-    };
+    // Включаем stderr (например ошибки сборки) в общий кандидат ДО проверки never_worse,
+    // чтобы не дублировать stderr и не превышать размер baseline.
+    let stderr_trimmed = stderr.trim();
+    if !stderr_trimmed.is_empty() && !filtered.contains(stderr_trimmed) {
+        if !filtered.is_empty() && !filtered.ends_with('\n') {
+            filtered.push('\n');
+        }
+        filtered.push_str(stderr_trimmed);
+    }
 
-    // Include stderr if present (build errors, etc.)
-    if !stderr.trim().is_empty() {
-        eprintln!("{}", stderr.trim());
+    let hint = crate::tee::tee_and_hint(&raw, "go_test", exit_code);
+    let body = match hint.as_deref() {
+        Some(h) => format!("{}\n{}", filtered, h),
+        None => filtered.clone(),
+    };
+    // 0.10.0: NDJSON that rtk injected is not the caller's machine protocol, and its test
+    // output words are not a failure signal (guard_exit owns the exit verdict).
+    let shown = if inject_json {
+        crate::guard::never_worse_rendered_for_exit(&baseline, &body, exit_code).to_string()
+    } else {
+        crate::guard::never_worse_for_exit(&raw, &body, exit_code).to_string()
+    };
+    if !shown.is_empty() {
+        if shown.ends_with('\n') {
+            print!("{}", shown);
+        } else {
+            println!("{}", shown);
+        }
     }
 
     timer.track(
@@ -153,7 +169,18 @@ pub fn run_build(args: &[String], verbose: u8) -> Result<()> {
     let filtered = crate::guard::guard_exit(&raw, exit_code, "go build", &filter_go_build(&raw));
 
     let hint = crate::tee::tee_and_hint(&raw, "go_build", exit_code);
-    let shown = crate::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
+    let body = match hint.as_deref() {
+        Some(h) => format!("{}\n{}", filtered, h),
+        None => filtered.clone(),
+    };
+    let shown = crate::guard::never_worse_for_exit(&raw, &body, exit_code).to_string();
+    if !shown.is_empty() {
+        if shown.ends_with('\n') {
+            print!("{}", shown);
+        } else {
+            println!("{}", shown);
+        }
+    }
 
     timer.track(
         &format!("go build {}", args.join(" ")),
@@ -338,7 +365,7 @@ pub fn run_other(args: &[OsString], verbose: u8) -> Result<()> {
 /// that are not events (a toolchain message) are kept as printed.
 fn plain_go_test_text(json_stdout: &str, verbose: bool) -> String {
     let mut plain = String::new(); // 0.11.2
-    // 0.11.2: go prints each package as one block when it finishes; the stream interleaves.
+                                   // 0.11.2: go prints each package as one block when it finishes; the stream interleaves.
     let mut blocks: HashMap<String, String> = HashMap::new();
     let mut block_order: Vec<String> = Vec::new(); // 0.11.2
     let mut pending: Vec<(String, String, String)> = Vec::new(); // 0.11.2: (package, test, text)
@@ -360,7 +387,9 @@ fn plain_go_test_text(json_stdout: &str, verbose: bool) -> String {
             String::new()
         });
         let position = |pending: &[(String, String, String)], test: &str| {
-            pending.iter().position(|(p, t, _)| *p == package && t == test)
+            pending
+                .iter()
+                .position(|(p, t, _)| *p == package && t == test)
         }; // 0.11.2
         match (event.test.as_deref(), event.action.as_str()) {
             (_, "output") if verbose => block.push_str(output), // 0.11.2
@@ -766,12 +795,21 @@ mod tests {
         let plain = include_str!("../tests/fixtures/go_test_go121_pass_and_fail.plain.txt"); // 0.11.2
         let verbose = include_str!("../tests/fixtures/go_test_go121_pass_and_fail.verbose.txt"); // 0.11.2
         let rebuilt = plain_go_test_text(json, false); // 0.11.2
-        assert!(within_ten_percent(&rebuilt, plain), "{rebuilt}\n---\n{plain}"); // 0.11.2
+        assert!(
+            within_ten_percent(&rebuilt, plain),
+            "{rebuilt}\n---\n{plain}"
+        ); // 0.11.2
         assert!(rebuilt.contains("--- FAIL: TestBad") && rebuilt.contains("want 1 got 2")); // 0.11.2
         assert!(!rebuilt.contains("hidden unless verbose") && !rebuilt.contains("=== RUN")); // 0.11.2
         let rebuilt_verbose = plain_go_test_text(json, true); // 0.11.2
-        assert!(within_ten_percent(&rebuilt_verbose, verbose), "{rebuilt_verbose}"); // 0.11.2
-        assert!(json.len() > plain.len() * 20, "fixture must show the -json inflation"); // 0.11.2
+        assert!(
+            within_ten_percent(&rebuilt_verbose, verbose),
+            "{rebuilt_verbose}"
+        ); // 0.11.2
+        assert!(
+            json.len() > plain.len() * 20,
+            "fixture must show the -json inflation"
+        ); // 0.11.2
     }
 
     // 0.10.0: real `go test -json` from go1.25.1 — one package fails to compile, one test
@@ -780,11 +818,17 @@ mod tests {
     fn go124_build_events_are_summarised_with_the_compiler_error() {
         let raw = include_str!("../tests/fixtures/go_test_go125_build_and_test_fail.json");
         let summary = filter_go_test_json(raw);
-        assert!(summary.starts_with("Go test: 3 passed, 2 failed in 3 packages"), "{summary}");
+        assert!(
+            summary.starts_with("Go test: 3 passed, 2 failed in 3 packages"),
+            "{summary}"
+        );
         assert!(summary.contains("c [build failed]"), "{summary}");
         assert!(summary.contains("c/c.go:4:9: cannot use"), "{summary}");
         assert!(summary.contains("[FAIL] TestFail"), "{summary}");
-        assert!(summary.contains("a_test.go:10: expected 1, got 2"), "{summary}");
+        assert!(
+            summary.contains("a_test.go:10: expected 1, got 2"),
+            "{summary}"
+        );
         assert!(summary.len() < 600, "{} bytes", summary.len());
         assert_eq!(
             crate::guard::never_worse_rendered(raw, &summary),

@@ -61,12 +61,12 @@ patches = [
   "patches/icm/0.11.9-exit-with-parent.patch",
 ]
 patch_sha256 = [
-  "a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323",
+  "c1c3cbce074cf3c517a302f76fedfb9968267b80156b8571ef6690ca4ae5005c",
 ]
 
 [[engine]]
 name = "rtk"
-version = "1.4.0-fork.1"
+version = "1.4.0-fork.2"
 tag = "worktree-snapshot"
 commit = "5f403c465cbdbe148e9ca03e0ac8e856eef0bfee"
 repository = "https://github.com/heAdz0r/rtk.git"

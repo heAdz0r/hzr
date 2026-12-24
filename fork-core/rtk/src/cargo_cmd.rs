@@ -225,14 +225,18 @@ where
     let filtered = filter_fn(&raw);
     let filtered =
         crate::guard::guard_exit(&raw, exit_code, &format!("cargo {}", subcommand), &filtered);
-    let filtered = crate::guard::never_worse(&raw, &filtered).to_string();
+    let filtered = crate::guard::never_worse_for_exit(&raw, &filtered, exit_code).to_string();
 
     if let Some(hint) = crate::tee::tee_and_hint(&raw, &format!("cargo_{}", subcommand), exit_code)
     // upstream sync: tee
     {
         println!("{}\n{}", filtered, hint);
     } else if !filtered.is_empty() {
-        println!("{}", filtered);
+        if filtered.ends_with('\n') {
+            print!("{}", filtered);
+        } else {
+            println!("{}", filtered);
+        }
     }
 
     timer.track(
@@ -308,13 +312,17 @@ where
     let filtered = filter_fn(&raw, exit_code);
     let filtered =
         crate::guard::guard_exit(&raw, exit_code, &format!("cargo {}", subcommand), &filtered);
-    let filtered = crate::guard::never_worse(&raw, &filtered).to_string();
+    let filtered = crate::guard::never_worse_for_exit(&raw, &filtered, exit_code).to_string();
 
     if let Some(hint) = crate::tee::tee_and_hint(&raw, &format!("cargo_{}", subcommand), exit_code)
     {
         println!("{}\n{}", filtered, hint);
     } else if !filtered.is_empty() {
-        println!("{}", filtered);
+        if filtered.ends_with('\n') {
+            print!("{}", filtered);
+        } else {
+            println!("{}", filtered);
+        }
     }
 
     timer.track(
@@ -387,13 +395,9 @@ fn run_clippy(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()
 }
 
 fn run_check(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
-    run_cargo_filtered_with_exit(
-        prefix_args,
-        "check",
-        args,
-        verbose,
-        |output, exit_code| filter_cargo_build_labeled(output, "check", exit_code),
-    )
+    run_cargo_filtered_with_exit(prefix_args, "check", args, verbose, |output, exit_code| {
+        filter_cargo_build_labeled(output, "check", exit_code)
+    })
 }
 
 fn run_install(prefix_args: &[String], args: &[String], verbose: u8) -> Result<()> {
@@ -639,9 +643,8 @@ fn extract_nextest_count(rest: &str, label: &str) -> u32 {
     while let Some(found) = rest[pos..].find(label) {
         let abs = pos + found;
         let before = rest[..abs].trim_end();
-        let num_start = before
-            .rfind(|c: char| !c.is_ascii_digit())
-            .map_or(0, |idx| idx + 1);
+        // Безопасная граница среза для многобайтного UTF-8 (например `✓1 passed`).
+        let num_start = before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         let digits = &before[num_start..];
         let after_idx = abs + label_bytes.len();
         let valid_after = bytes
@@ -1021,6 +1024,9 @@ fn filter_cargo_build_labeled(output: &str, label: &str, exit_code: i32) -> Stri
         .max(json.warnings.len());
 
     if error_count == 0 && warnings == 0 && exit_code == 0 {
+        if compiled == 0 {
+            return format!("cargo {}: ok", label);
+        }
         return format!("✓ cargo {} ({} crates compiled)", label, compiled);
     }
 
@@ -1158,14 +1164,18 @@ impl AggregatedTestResult {
             format!("{} suites", self.suites)
         };
 
-        let mark = if self.failed > 0 { "✗" } else { "✓" };
+        let prefix = if self.failed > 0 {
+            "✗ cargo test:"
+        } else {
+            "cargo test:"
+        };
         if self.has_duration {
             format!(
-                "{mark} cargo test: {} ({}, {:.2}s)",
+                "{prefix} {} ({}, {:.2}s)",
                 counts, suite_text, self.duration_secs
             )
         } else {
-            format!("{mark} cargo test: {} ({})", counts, suite_text)
+            format!("{prefix} {} ({})", counts, suite_text)
         }
     }
 }
@@ -1269,14 +1279,19 @@ pub(crate) fn filter_cargo_test(output: &str) -> String {
         } else {
             format_cargo_test_failures(failures)
         };
-        format!(
-            "{}{}\n{}\n{}{}",
-            details,
-            base,
-            diag.warnings_line(),
-            diag.errors_line(),
-            warning_lines
-        )
+        // При отсутствии предупреждений и ошибок компилятора не добавляем шумные `warnings: 0` / `errors: 0`.
+        if diag.warnings == 0 && diag.errors == 0 && warning_lines.is_empty() {
+            format!("{}{}", details, base)
+        } else {
+            format!(
+                "{}{}\n{}\n{}{}",
+                details,
+                base,
+                diag.warnings_line(),
+                diag.errors_line(),
+                warning_lines
+            )
+        }
     }
     // 0.11.0 (upstream PR #2877): a passing run said only "warnings: 1 (src/lib.rs)";
     // the agent read the build as clean or re-ran it. Name each warning and where.
@@ -1325,7 +1340,12 @@ pub(crate) fn filter_cargo_test(output: &str) -> String {
         );
     }
 
-    with_diag("cargo test: completed".to_string(), &failures, &diag, &warning_lines)
+    with_diag(
+        "cargo test: completed".to_string(),
+        &failures,
+        &diag,
+        &warning_lines,
+    )
 }
 
 /// `warning: <message> --> <file:line:col>` for each compiler warning, capped.
@@ -1519,7 +1539,7 @@ fn filter_cargo_clippy(output: &str) -> String {
         .sum();
 
     if error_count == 0 && warning_count == 0 {
-        return "✓ cargo clippy: No issues found".to_string();
+        return "cargo clippy: No issues found".to_string();
     }
 
     let mut result = String::new();
@@ -1594,7 +1614,10 @@ warning: unused variable: `unused`\n --> src/lib.rs:1:18\n  |\n1 | pub fn f() { 
 warning: `cw` (lib test) generated 1 warning\n    Finished `test` profile\n     Running unittests src/lib.rs\n\n\
 running 1 test\ntest t ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
         let out = filter_cargo_test(output);
-        assert!(out.contains("warning: unused variable: `unused` --> src/lib.rs:1:18"), "{out}");
+        assert!(
+            out.contains("warning: unused variable: `unused` --> src/lib.rs:1:18"),
+            "{out}"
+        );
         assert!(!out.contains("generated 1 warning"), "{out}");
     }
 
@@ -1687,13 +1710,13 @@ test utils::tests::test_strip_ansi_simple ... ok
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 "#;
         let result = filter_cargo_test(output);
-        assert!(
-            result.contains("✓ cargo test: 15 passed (1 suite, 0.01s)"),
-            "Expected compact format, got: {}",
+        assert_eq!(
+            result, "cargo test: 15 passed (1 suite, 0.01s)",
+            "Expected compact format without zero diag lines, got: {}",
             result
         );
-        assert!(result.contains("warnings: 0"));
-        assert!(result.contains("errors: 0"));
+        assert!(!result.contains("warnings: 0"));
+        assert!(!result.contains("errors: 0"));
         assert!(!result.contains("Compiling"));
         assert!(!result.contains("test utils"));
     }
@@ -1712,7 +1735,7 @@ test foo::b ... ok
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 "#;
         let result = filter_cargo_test(output);
-        assert!(result.contains("✓ cargo test: 2 passed (1 suite, 0.01s)"));
+        assert!(result.contains("cargo test: 2 passed (1 suite, 0.01s)"));
         assert!(result.contains("warnings: 17"));
         assert!(result.contains("src/init.rs"));
         assert!(result.contains("src/cc_economics.rs"));
@@ -1738,8 +1761,8 @@ failures:
 "#;
         let result = filter_cargo_test(output);
         assert!(result.contains("✗ cargo test: 4 passed, 1 failed (1 suite)"));
-        assert!(result.contains("warnings: 0"));
-        assert!(result.contains("errors: 0"));
+        assert!(!result.contains("warnings: 0"));
+        assert!(!result.contains("errors: 0"));
         assert!(result.contains("FAILURES (1)"));
         assert!(result.contains("foo::test_b"));
         assert!(result.contains("assert_eq!(1, 2)"));
@@ -1771,8 +1794,8 @@ running 32 tests
 test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
 "#;
         let result = filter_cargo_test(output);
-        assert!(
-            result.contains("✓ cargo test: 137 passed (4 suites, 1.45s)"),
+        assert_eq!(
+            result, "cargo test: 137 passed (4 suites, 1.45s)",
             "Expected aggregated format, got: {}",
             result
         );
@@ -1809,8 +1832,8 @@ running 10 tests
             "got: {}",
             result
         );
-        assert!(result.contains("warnings: 0"), "got: {}", result);
-        assert!(result.contains("errors: 0"), "got: {}", result);
+        assert!(!result.contains("warnings: 0"), "got: {}", result);
+        assert!(!result.contains("errors: 0"), "got: {}", result);
         assert!(result.contains("FAILURES (1)"), "got: {}", result);
         assert!(result.contains("test_bad"), "got: {}", result);
         assert!(result.contains("assertion failed"), "got: {}", result);
@@ -1856,8 +1879,8 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 "#;
         let result = filter_cargo_test(output);
-        assert!(
-            result.contains("✓ cargo test: 0 passed (3 suites, 0.00s)"),
+        assert_eq!(
+            result, "cargo test: 0 passed (3 suites, 0.00s)",
             "Expected compact format for zero tests, got: {}",
             result
         );
@@ -1876,8 +1899,8 @@ running 20 tests
 test result: ok. 18 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.20s
 "#;
         let result = filter_cargo_test(output);
-        assert!(
-            result.contains("✓ cargo test: 63 passed, 5 ignored, 2 filtered out (2 suites, 0.70s)"),
+        assert_eq!(
+            result, "cargo test: 63 passed, 5 ignored, 2 filtered out (2 suites, 0.70s)",
             "Expected compact format with ignored and filtered, got: {}",
             result
         );
@@ -1891,8 +1914,8 @@ running 15 tests
 test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 "#;
         let result = filter_cargo_test(output);
-        assert!(
-            result.contains("✓ cargo test: 15 passed (1 suite, 0.01s)"),
+        assert_eq!(
+            result, "cargo test: 15 passed (1 suite, 0.01s)",
             "Expected singular 'suite', got: {}",
             result
         );
@@ -1976,7 +1999,37 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
     Finished dev [unoptimized + debuginfo] target(s) in 1.53s
 "#;
         let result = filter_cargo_clippy(output);
-        assert!(result.contains("✓ cargo clippy: No issues found"));
+        assert_eq!(result, "cargo clippy: No issues found");
+    }
+
+    #[test]
+    fn test_filter_cargo_check_clean_incremental() {
+        let output = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.03s\n";
+        assert_eq!(
+            filter_cargo_build_labeled(output, "check", 0),
+            "cargo check: ok"
+        );
+    }
+
+    #[test]
+    fn test_extract_nextest_count_handles_multibyte_utf8_prefix() {
+        // Регрессия паники среза на границе UTF-8 символа (например `✓1 passed`).
+        let input = "Summary [ 1.00s] 1 test run: ✓1 passed";
+        let out = filter_cargo_nextest(input);
+        assert_eq!(out, "✓ cargo nextest: 1 passed (1.00s)");
+    }
+
+    #[test]
+    fn test_nextest_timeout_only_summary_survives_guard_exit() {
+        let raw = "Starting 1 test across 1 binary\n\
+TIMEOUT [ 5.00s] crate::slow_test\n\
+Summary [ 5.00s] 1 test run: 0 passed, 1 timed out\n";
+        let filtered = filter_cargo_nextest(raw);
+        assert!(filtered.contains("1 timed out"), "{filtered}");
+        assert_eq!(
+            crate::guard::guard_exit(raw, 100, "cargo nextest", &filtered),
+            filtered
+        );
     }
 
     #[test]
@@ -2565,7 +2618,10 @@ warning: unused variable: `y` [unused_variables]\n  --> src/lib.rs:20:9\n\
             Some(CargoCommand::Check)
         );
         // `r` / `run` идёт через passthrough, чтобы не ломать вывод пользовательской программы.
-        assert_eq!(parse_cargo_invocation(&owned(&["r", "--", "--flag"])).command, None);
+        assert_eq!(
+            parse_cargo_invocation(&owned(&["r", "--", "--flag"])).command,
+            None
+        );
     }
 
     #[test]
@@ -2594,10 +2650,25 @@ TIMEOUT [ 60.001s] my_crate::hangs
 Summary [ 60.050s] 3 tests run: 1 passed, 1 failed, 1 timed out
 ";
         let out = filter_cargo_nextest(raw);
-        assert!(!out.contains("flaky_pass"), "recovered retry must be dropped: {out}");
-        assert!(!out.contains("first attempt detail"), "earlier retry must be replaced: {out}");
-        assert!(out.contains("final attempt detail"), "last retry must be kept: {out}");
-        assert!(out.contains("TIMEOUT [ 60.001s] my_crate::hangs"), "timeout must be kept: {out}");
-        assert!(out.contains("1 timed out"), "timeout summary must be kept: {out}");
+        assert!(
+            !out.contains("flaky_pass"),
+            "recovered retry must be dropped: {out}"
+        );
+        assert!(
+            !out.contains("first attempt detail"),
+            "earlier retry must be replaced: {out}"
+        );
+        assert!(
+            out.contains("final attempt detail"),
+            "last retry must be kept: {out}"
+        );
+        assert!(
+            out.contains("TIMEOUT [ 60.001s] my_crate::hangs"),
+            "timeout must be kept: {out}"
+        );
+        assert!(
+            out.contains("1 timed out"),
+            "timeout summary must be kept: {out}"
+        );
     }
 }

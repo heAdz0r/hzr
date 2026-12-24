@@ -433,10 +433,11 @@ fn looks_like_rejected_injected_flag(stderr: &str) -> bool {
         || lower.contains("usage:")
 }
 
-fn show_file(paths: &[String], extra_args: &[String]) -> bool {
+fn show_file(engine: Engine, paths: &[String], extra_args: &[String]) -> bool {
     // Последний из `-h`/`--no-filename` и `-H`/`--with-filename` имеет приоритет.
     let mut explicit_filename: Option<bool> = None;
     let mut has_recursive_flag = false;
+    let is_grep = matches!(engine, Engine::Grep);
     let mut i = 0;
     while i < extra_args.len() {
         let arg = extra_args[i].as_str();
@@ -449,7 +450,7 @@ fn show_file(paths: &[String], extra_args: &[String]) -> bool {
             || arg == "--directories=recurse"
         {
             has_recursive_flag = true;
-        } else if arg == "-d" || arg == "--directories" {
+        } else if arg == "--directories" {
             // `-d read` / `-d skip` после `-r` не должны сбрасывать `has_recursive_flag`,
             // так как реальный grep при `-r -d read`/`-r -d skip` сохраняет префикс имени файла.
             if extra_args.get(i + 1).map(String::as_str) == Some("recurse") {
@@ -457,13 +458,53 @@ fn show_file(paths: &[String], extra_args: &[String]) -> bool {
             }
             i += 2;
             continue;
-        } else if let Some(cluster) = arg.strip_prefix('-').filter(|s| !s.starts_with('-')) {
-            for ch in cluster.chars() {
-                match ch {
-                    'H' => explicit_filename = Some(true),
-                    'h' => explicit_filename = Some(false),
-                    'r' | 'R' => has_recursive_flag = true,
-                    _ => {}
+        } else if arg == "--regexp" || VALUE_FLAGS_LONG.contains(&arg) {
+            // Пропускаем отдельный аргумент-значение длинного флага (например `--glob -h`).
+            i += 2;
+            continue;
+        } else if let Some(cluster) = arg
+            .strip_prefix('-')
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            // Разбираем кластер с учётом движка: останавливаемся на первом флаге со значением
+            // и трактуем `-r`/`-R` как рекурсию только для grep (у rg `-r` означает `--replace`).
+            let scan_bools = |flags: &str, explicit: &mut Option<bool>, recursive: &mut bool| {
+                for ch in flags.chars() {
+                    match ch {
+                        'H' => *explicit = Some(true),
+                        'h' => *explicit = Some(false),
+                        'r' | 'R' if is_grep => *recursive = true,
+                        _ => {}
+                    }
+                }
+            };
+            match parse_cluster(engine, cluster) {
+                ClusterResult::Boolean(Some(prefix)) => {
+                    scan_bools(&prefix, &mut explicit_filename, &mut has_recursive_flag);
+                }
+                ClusterResult::Boolean(None) => {}
+                ClusterResult::ValueTaking {
+                    prefix,
+                    flag,
+                    inline,
+                } => {
+                    if let Some(p) = prefix {
+                        scan_bools(&p, &mut explicit_filename, &mut has_recursive_flag);
+                    }
+                    if is_grep && flag == 'd' {
+                        let value = if !inline.is_empty() {
+                            Some(inline.as_str())
+                        } else {
+                            extra_args.get(i + 1).map(String::as_str)
+                        };
+                        if value == Some("recurse") {
+                            has_recursive_flag = true;
+                        }
+                    }
+                    if inline.is_empty() {
+                        i += 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -474,9 +515,7 @@ fn show_file(paths: &[String], extra_args: &[String]) -> bool {
         return explicit;
     }
 
-    paths.len() > 1
-        || paths.iter().any(|p| std::path::Path::new(p).is_dir())
-        || has_recursive_flag
+    paths.len() > 1 || paths.iter().any(|p| std::path::Path::new(p).is_dir()) || has_recursive_flag
 }
 
 fn show_line(extra_args: &[String]) -> bool {
@@ -495,7 +534,7 @@ fn run_streaming_search(
     real_cmd: &str,
 ) -> Result<i32> {
     let filter = SearchStreamFilter {
-        show_file: show_file(paths, extra_args),
+        show_file: show_file(engine, paths, extra_args),
         show_line: show_line(extra_args),
         max_results,
         shown: 0,
@@ -648,8 +687,8 @@ pub fn run(
 
     // 0.11.2: `-` always reads stdin; with no path operand only readable input does. An
     // agent harness runs with stdin on /dev/null, where rg searches the working directory.
-    let reads_piped_stdin = paths.iter().any(|path| path == "-")
-        || (paths.is_empty() && stdin_is_readable_input());
+    let reads_piped_stdin =
+        paths.iter().any(|path| path == "-") || (paths.is_empty() && stdin_is_readable_input());
 
     // format/shape flags (-c/-l/-o/...): already-minimal native output, passthrough.
     if has_format_flag(&extra_args) {
@@ -674,9 +713,9 @@ pub fn run(
     let raw_output = result.stdout.clone();
 
     // BusyBox / BSD grep fallback (#5192): если grep отверг инъецированные флаги (`--null`, `-I`),
-    // перезапускаем исходную команду пользователя без наших флагов.
+    // перезапускаем исходную команду пользователя без наших флагов при любом ненулевом коде выхода.
     if matches!(engine, Engine::Grep)
-        && exit_code == 2
+        && exit_code != 0
         && raw_output.is_empty()
         && looks_like_rejected_injected_flag(&result.stderr)
     {
@@ -730,7 +769,7 @@ pub fn run(
     // show one (multiple files, a directory, -r or -H), the line number only with
     // -n. We force -nH--null for robust parsing, then drop what the engine itself
     // would not have shown.
-    let show_file = by_file.len() > 1 || show_file(&paths, &extra_args);
+    let show_file = by_file.len() > 1 || show_file(engine, &paths, &extra_args);
     let show_line = show_line(&extra_args);
 
     // Faithful baseline: exactly what the real command prints, full content.
@@ -1009,15 +1048,20 @@ mod tests {
         // rg: -r REPLACEMENT and -E ENCODING take values.
         let (patterns, paths, flags) =
             extract_pattern_path(Engine::Rg, &["-r", "X", "foo", "src/a.rs"]);
-        assert_eq!((patterns, paths), (vec!["foo".to_string()], vec!["src/a.rs".to_string()]));
+        assert_eq!(
+            (patterns, paths),
+            (vec!["foo".to_string()], vec!["src/a.rs".to_string()])
+        );
         assert_eq!(flags, vec!["-r", "X"]);
         let (patterns, _, flags) = extract_pattern_path(Engine::Rg, &["-E", "utf-8", "foo"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(flags, vec!["-E", "utf-8"]);
         // grep: -r is recursive and -T is a boolean.
-        let (patterns, paths, flags) =
-            extract_pattern_path(Engine::Grep, &["-rT", "foo", "src"]);
-        assert_eq!((patterns, paths), (vec!["foo".to_string()], vec!["src".to_string()]));
+        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-rT", "foo", "src"]);
+        assert_eq!(
+            (patterns, paths),
+            (vec!["foo".to_string()], vec!["src".to_string()])
+        );
         assert_eq!(flags, vec!["-rT"]);
     }
 
@@ -1026,11 +1070,11 @@ mod tests {
         let single = vec!["file.txt".to_string()];
         let args_read = vec!["-r".to_string(), "-d".to_string(), "read".to_string()];
         let args_skip = vec!["-r".to_string(), "-d".to_string(), "skip".to_string()];
-        assert!(show_file(&single, &args_read));
-        assert!(show_file(&single, &args_skip));
+        assert!(show_file(Engine::Grep, &single, &args_read));
+        assert!(show_file(Engine::Grep, &single, &args_skip));
         // Явный `-h` всё же подавляет имя файла.
         let args_no_file = vec!["-r".to_string(), "-h".to_string()];
-        assert!(!show_file(&single, &args_no_file));
+        assert!(!show_file(Engine::Grep, &single, &args_no_file));
     }
 
     #[test]
@@ -1054,7 +1098,10 @@ mod tests {
             heading_output(raw, true),
             "src/a.rs\n10:let a = 1;\n11-context\n20:let b = 2;\n\nsrc/b.rs\n3:use a;\n"
         );
-        assert_eq!(heading_output(raw, false), "src/a.rs\nlet a = 1;\ncontext\nlet b = 2;\n\nsrc/b.rs\nuse a;\n");
+        assert_eq!(
+            heading_output(raw, false),
+            "src/a.rs\nlet a = 1;\ncontext\nlet b = 2;\n\nsrc/b.rs\nuse a;\n"
+        );
     }
 
     #[test]
@@ -1140,14 +1187,18 @@ mod tests {
     #[test]
     fn test_parse_cluster_e_inline_value() {
         // -ecarrot: inline="carrot" — no r/R stripping on the value bytes
-        assert_eq!(parse_cluster(Engine::Grep, "ecarrot"), vt(None, 'e', "carrot"));
+        assert_eq!(
+            parse_cluster(Engine::Grep, "ecarrot"),
+            vt(None, 'e', "carrot")
+        );
     }
 
     #[test]
     fn test_parse_cluster_e_inline_value_no_rstrip() {
         // The 'r' chars in "carrot" must survive verbatim in the inline field.
         // If strip_r were called on inline bytes, this would return "caot".
-        let ClusterResult::ValueTaking { inline, .. } = parse_cluster(Engine::Grep, "ecarrot") else {
+        let ClusterResult::ValueTaking { inline, .. } = parse_cluster(Engine::Grep, "ecarrot")
+        else {
             panic!("expected ValueTaking");
         };
         assert_eq!(inline, "carrot");
@@ -1220,7 +1271,8 @@ mod tests {
     #[test]
     fn test_extract_value_taking_flag() {
         // -A 2 must not steal "error" as its value
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-A", "2", "error", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["-A", "2", "error", "src"]);
         assert_eq!(patterns, vec!["error"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-A", "2"]);
@@ -1238,7 +1290,8 @@ mod tests {
     #[test]
     fn test_extract_cluster_ending_in_e() {
         // -rne PATTERN: rn kept, e consumes PATTERN as the pattern
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-rne", "PATTERN", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["-rne", "PATTERN", "src"]);
         assert_eq!(patterns, vec!["PATTERN"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-rn"]);
@@ -1247,7 +1300,8 @@ mod tests {
     #[test]
     fn test_extract_cluster_ending_in_value_flag() {
         // -rA 2: r kept as its own flag, A consumes 2 as context value
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-rA", "2", "foo", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["-rA", "2", "foo", "src"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-r", "-A", "2"]);
@@ -1255,7 +1309,8 @@ mod tests {
 
     #[test]
     fn test_extract_multi_path() {
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["TODO", "src", "tests"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["TODO", "src", "tests"]);
         assert_eq!(patterns, vec!["TODO"]);
         assert_eq!(paths, vec!["src", "tests"]);
         assert!(flags.is_empty());
@@ -1264,7 +1319,8 @@ mod tests {
     #[test]
     fn test_extract_glob_value() {
         // -g '*.md' must not steal "agent" as its value
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Rg, &["-i", "x", "agent", "-g", "*.md"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Rg, &["-i", "x", "agent", "-g", "*.md"]);
         assert_eq!(patterns, vec!["x"]);
         assert_eq!(paths, vec!["agent"]);
         assert_eq!(flags, vec!["-i", "-g", "*.md"]);
@@ -1280,7 +1336,8 @@ mod tests {
 
     #[test]
     fn test_extract_multi_e() {
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-e", "foo", "-e", "bar", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["-e", "foo", "-e", "bar", "src"]);
         assert_eq!(patterns, vec!["foo", "bar"]);
         assert_eq!(paths, vec!["src"]);
         assert!(flags.is_empty());
@@ -1365,7 +1422,8 @@ mod tests {
 
     #[test]
     fn test_extract_long_glob_value() {
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["compact", "sub", "--glob", "*.md"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["compact", "sub", "--glob", "*.md"]);
         assert_eq!(patterns, vec!["compact"]);
         assert_eq!(paths, vec!["sub"]);
         assert_eq!(flags, vec!["--glob", "*.md"]);
@@ -1373,7 +1431,8 @@ mod tests {
 
     #[test]
     fn test_extract_long_max_count() {
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["--max-count", "1", "fn", "file"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["--max-count", "1", "fn", "file"]);
         assert_eq!(patterns, vec!["fn"]);
         assert_eq!(paths, vec!["file"]);
         assert_eq!(flags, vec!["--max-count", "1"]);
@@ -1382,7 +1441,8 @@ mod tests {
     #[test]
     fn test_extract_short_type() {
         // -t rust: type filter, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Rg, &["-t", "rust", "fn", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Rg, &["-t", "rust", "fn", "src"]);
         assert_eq!(patterns, vec!["fn"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-t", "rust"]);
@@ -1391,7 +1451,8 @@ mod tests {
     #[test]
     fn test_extract_short_max_depth() {
         // -d 3: max-depth, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["-d", "3", "foo", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["-d", "3", "foo", "src"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-d", "3"]);
@@ -1400,7 +1461,8 @@ mod tests {
     #[test]
     fn test_extract_short_max_columns() {
         // -M 120: max-columns, value must not become pattern
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Rg, &["-M", "120", "foo", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Rg, &["-M", "120", "foo", "src"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["-M", "120"]);
@@ -1409,7 +1471,8 @@ mod tests {
     #[test]
     fn test_extract_long_regexp() {
         // --regexp is the long form of -e; value goes to patterns
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["--regexp", "fn run", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["--regexp", "fn run", "src"]);
         assert_eq!(patterns, vec!["fn run"]);
         assert_eq!(paths, vec!["src"]);
         assert!(flags.is_empty());
@@ -1418,7 +1481,8 @@ mod tests {
     #[test]
     fn test_extract_long_regexp_multi() {
         // --regexp can be combined with -e
-        let (patterns, paths, _) = extract_pattern_path(Engine::Grep, &["--regexp", "foo", "-e", "bar", "src"]);
+        let (patterns, paths, _) =
+            extract_pattern_path(Engine::Grep, &["--regexp", "foo", "-e", "bar", "src"]);
         assert_eq!(patterns, vec!["foo", "bar"]);
         assert_eq!(paths, vec!["src"]);
     }
@@ -1434,7 +1498,8 @@ mod tests {
 
     #[test]
     fn test_extract_long_engine() {
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["--engine", "pcre2", "foo", "src"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["--engine", "pcre2", "foo", "src"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["--engine", "pcre2"]);
@@ -1461,7 +1526,8 @@ mod tests {
     #[test]
     fn test_extract_long_flag_inline_eq_passthrough() {
         // --glob=*.rs is one token (inline =): passes through as-is, not consumed as pair
-        let (patterns, paths, flags) = extract_pattern_path(Engine::Grep, &["foo", "src", "--glob=*.rs"]);
+        let (patterns, paths, flags) =
+            extract_pattern_path(Engine::Grep, &["foo", "src", "--glob=*.rs"]);
         assert_eq!(patterns, vec!["foo"]);
         assert_eq!(paths, vec!["src"]);
         assert_eq!(flags, vec!["--glob=*.rs"]);
@@ -1739,5 +1805,41 @@ mod tests {
         let stdout =
             "file.txt\x003-context_before\nfile.txt\x004:match\nfile.txt\x005-context_after\n";
         assert_eq!(unparsed_signal(stdout), 0);
+    }
+
+    #[test]
+    fn test_show_file_respects_engine_value_flags_and_clusters() {
+        // `rg -g*.h pat a.rs b.rs`: `.h` внутри `-g*.h` — это значение флага `-g`, а не `-h`.
+        let (_, paths, extra) = extract_pattern_path(Engine::Rg, &["-g*.h", "pat", "a.rs", "b.rs"]);
+        assert!(show_file(Engine::Rg, &paths, &extra));
+        // Также проверяем прямой вызов с неразделённым кластером `-g*.h`.
+        assert!(show_file(
+            Engine::Rg,
+            &["a.rs".into(), "b.rs".into()],
+            &["-g*.h".into()]
+        ));
+
+        // `rg -r repl pat single.txt`: в rg `-r` — это `--replace`, а не рекурсия.
+        let (_, paths, extra) =
+            extract_pattern_path(Engine::Rg, &["-r", "repl", "pat", "single.txt"]);
+        assert!(!show_file(Engine::Rg, &paths, &extra));
+
+        // `grep -dread pat file.txt`: `read` внутри `-dread` — значение `-d`, а не `-r`.
+        assert!(!show_file(
+            Engine::Grep,
+            &["file.txt".into()],
+            &["-dread".into()]
+        ));
+        assert!(show_file(
+            Engine::Grep,
+            &["file.txt".into()],
+            &["-drecurse".into()]
+        ));
+        // Длинный флаг со значением `-h` не должен трактоваться как `--no-filename`.
+        assert!(show_file(
+            Engine::Rg,
+            &["a.rs".into(), "b.rs".into()],
+            &["--glob".into(), "-h".into()]
+        ));
     }
 }

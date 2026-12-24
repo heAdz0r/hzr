@@ -55,6 +55,16 @@ impl Drop for CancelJobOnDrop {
     }
 }
 
+/// Ответ `POST /v1/ledger/compact` от демона `hzrd`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LedgerCompactApiResponse {
+    pub compacted: bool,
+    pub reclaimed_bytes: u64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub migrated_rows: u64,
+}
+
 pub struct DaemonClient {
     http: reqwest::Client,
     endpoint: String,
@@ -116,6 +126,13 @@ impl DaemonClient {
         &self,
     ) -> Result<hzr_protocol::ClearFailedWatchersApiResponse, ClientError> {
         self.post("/v1/index/watchers/clear-failed", &serde_json::json!({}))
+            .await
+    }
+
+    /// 0.13.1: сериализует компактизацию `hzr.sqlite` (`VACUUM` + WAL checkpoint) через
+    /// `LedgerWriter` работающего демона `hzrd`, избегая конфликта блокировок `SQLITE_BUSY`.
+    pub async fn ledger_compact(&self) -> Result<LedgerCompactApiResponse, ClientError> {
+        self.post("/v1/ledger/compact", &serde_json::json!({}))
             .await
     }
 

@@ -503,24 +503,81 @@ fn strip_trailing_redirects(cmd: &str) -> (&str, &str) {
     (cmd_part, redir_part)
 }
 
-lazy_static! {
-    /// Matches a bash line-continuation: a backslash immediately followed by
-    /// `\n` or `\r\n`, *plus* any horizontal whitespace on the line before AND
-    /// after the break. This is what bash already collapses to a single space
-    /// before executing the command — rtk's hook matcher needs to do the same
-    /// so commands authored across multiple lines still hit the rewrite rules.
-    /// Consuming the trailing whitespace prevents double spaces in cases like
-    /// `git diff \<NL>HEAD~1`.
-    static ref LINE_CONTINUATION_RE: Regex =
-        Regex::new(r"(?m)[ \t\x0B\x0C]*\\\r?\n[ \t\x0B\x0C]*").unwrap();
-    static ref BASH_JOIN_RE: Regex = Regex::new(r"\\\r?\n").unwrap();
-}
-
-/// Replace every bash line continuation with a single space, mirroring what
-/// bash does before dispatching the command. Returns a borrowed `&str` when the
-/// input contains no continuations, so the common fast path allocates nothing.
+/// Удаляет shell-переносы строк `\<NL>` / `\<CRLF>` с учётом кавычек и экранирования bash:
+/// - внутри одинарных кавычек `'...'` не изменяет `\<NL>`;
+/// - экранированный слэш `\\<NL>` остаётся экранированным слэшем и реальным переносом строки;
+/// - вне кавычек `git\<NL>status` склеивается без пробела (`gitstatus`), а перенос с прилегающим
+///   горизонтальным пробелом (`git \<NL>    diff`) нормализуется в один пробел (`git diff`).
 fn collapse_line_continuations(s: &str) -> std::borrow::Cow<'_, str> {
-    LINE_CONTINUATION_RE.replace_all(s, " ")
+    if !s.contains("\\\n") && !s.contains("\\\r\n") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single {
+            let nl_len = if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                3
+            } else {
+                0
+            };
+            if nl_len > 0 {
+                changed = true;
+                i += nl_len;
+                if !in_double {
+                    // Вне кавычек: если до `\` или после `\n` есть горизонтальные пробелы,
+                    // сжимаем их в один пробел (или убираем полностью в самом начале строки).
+                    let had_leading_ws = out.ends_with([' ', '\t', '\x0B', '\x0C']);
+                    let mut had_trailing_ws = false;
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | 0x0B | 0x0C) {
+                        had_trailing_ws = true;
+                        i += 1;
+                    }
+                    if had_leading_ws || had_trailing_ws {
+                        while out.ends_with([' ', '\t', '\x0B', '\x0C']) {
+                            out.pop();
+                        }
+                        if !out.is_empty() && i < bytes.len() {
+                            out.push(' ');
+                        }
+                    }
+                }
+                continue;
+            }
+            // Обычное экранирование (включая `\\` перед `\n`): копируем пару целиком.
+            if i + 1 < bytes.len() {
+                out.push('\\');
+                let ch_start = i + 1;
+                let ch_len = s[ch_start..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&s[ch_start..ch_start + ch_len]);
+                i = ch_start + ch_len;
+                continue;
+            }
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        let slice = &s[i..i + ch_len];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        }
+        out.push_str(slice);
+        i += ch_len;
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
 }
 
 /// Returns `None` if the command is unsupported or ignored (hook should pass through).
@@ -891,17 +948,7 @@ fn rewrite_command_impl(
     excluded: &[String],
     transparent_prefixes: &[String],
 ) -> Option<String> {
-    if cmd.contains('\\') {
-        let joined = BASH_JOIN_RE.replace_all(cmd, "");
-        if has_heredoc(&joined) || joined.contains("$((") {
-            return None;
-        }
-    }
-
-    // Bash line continuations (`\<NL>`, `\<CRLF>`) and the leading whitespace that
-    // follows are syntactically equivalent to a single space, but `cmd.trim()` does
-    // not unwrap them so a leading backslash-newline used to defeat the whole matcher.
-    // Normalize first, then trim. See issue #1564.
+    // Нормализуем переносы строк `\<NL>` / `\<CRLF>` с учётом кавычек и экранирования bash.
     let normalized = collapse_line_continuations(cmd);
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -944,10 +991,7 @@ fn has_quoted_covered_command(command: &str) -> bool {
             continue;
         }
         // Снимаем кавычки с токена команды и проверяем, является ли он покрываемой командой.
-        let unquoted_program = shell_split(raw_word)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let unquoted_program = shell_split(raw_word).into_iter().next().unwrap_or_default();
         if unquoted_program.is_empty() {
             continue;
         }
@@ -993,16 +1037,24 @@ fn is_safe_shell_prefix_segment(segment: &str) -> bool {
                 return false;
             }
             word_refs[1..].iter().all(|arg| {
-                // Запрещаем флаги `-f`/`-p` и переопределение PATH (его проверяет отдельный guard).
-                !arg.starts_with('-')
-                    && !arg.starts_with("PATH=")
-                    && *arg != "PATH"
-                    && arg.split_once('=').is_none_or(|(name, _)| {
-                        !name.is_empty()
-                            && name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    })
+                // Запрещаем флаги `-f`/`-p`, невалидные идентификаторы и критичные переменные среды.
+                if arg.starts_with('-') {
+                    return false;
+                }
+                let name = arg.split_once('=').map_or(*arg, |(n, _)| n);
+                let valid_ident = name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid_ident {
+                    return false;
+                }
+                !matches!(name, "PATH" | "BASH_ENV" | "ENV" | "CDPATH" | "IFS")
+                    && !name.starts_with("RTK_")
+                    && !name.starts_with("HZR_")
+                    && !name.starts_with("LD_")
+                    && !name.starts_with("DYLD_")
             })
         }
         "cd" => {
@@ -1558,19 +1610,15 @@ fn rewrite_pipeline_producer(
         return None;
     }
     let producer = cmd[segment_start..first_pipe_offset].trim();
-    // 0.11.0 (upstream PR #4041): a listing whose rtk rendering reorders or regroups
-    // its lines — `ls` puts directories first, `find` groups by directory, `wc`,
-    // `tree`, `grep`/`rg` restructure — hands `head`/`tail` different items than
-    // the native producer would. Those producers stay native in a pipeline.
+    // Для строчных окон (`| head`, `| tail`, `| cat`) переписываем покрытые read-only команды
+    // (`rg`, `grep`, `find`, `ls`, `git ...`), оставляя нативными лишь команды, чей итог
+    // критически зависит от колоночной/итоговой строки (`wc`, `tree`, `du`).
     let stripped = ENV_PREFIX.replace(producer, "");
     let program = shell_split(stripped.trim())
         .first()
         .map(|word| executable_name(word).to_string())
         .unwrap_or_default();
-    if matches!(
-        program.as_str(),
-        "ls" | "find" | "tree" | "wc" | "grep" | "rg" | "du"
-    ) {
+    if matches!(program.as_str(), "tree" | "wc" | "du") {
         return None;
     }
     rewrite_segment_inner(
@@ -3009,8 +3057,26 @@ mod tests {
                 &[],
                 &[]
             ),
-            Some("export FOO=1 && cd crates && umask 022 && rtk rg -n \"foo bar\" src/".to_string())
+            Some(
+                "export FOO=1 && cd crates && umask 022 && rtk rg -n \"foo bar\" src/".to_string()
+            )
         );
+
+        // Переменные HZR/RTK/загрузчика и невалидные имена НЕ считаются безопасным префиксом.
+        for unsafe_prefix in [
+            "export RTK_DISABLED=1 && git status",
+            "export HZR_RAW_FIDELITY=1 HZR_RAW_FIDELITY_REASON=verbatim_source && git diff",
+            "export LD_PRELOAD=/tmp/x.so && git status",
+            "export DYLD_INSERT_LIBRARIES=/tmp/x.dylib && git status",
+            "export BASH_ENV=/tmp/e && git status",
+            "export 123BAD=1 && git status",
+            "export bad-name && git status",
+        ] {
+            assert!(
+                split_safe_shell_prefix(unsafe_prefix).is_none(),
+                "unsafe export prefix must be rejected: {unsafe_prefix}"
+            );
+        }
     }
 
     #[test]
@@ -3977,17 +4043,41 @@ mod tests {
         }
     }
 
-    // 0.11.0 (upstream PR #4041): listings rtk reorders stay native before head/tail.
+    // Пайпы в чистые строчные окна (`head`, `tail`) переписывают read-only команды (`rg`, `grep`, `find`, `ls`),
+    // а команды с итоговыми/колоночными строками (`wc`) и не-оконные потребители (`jq`, `awk`, `xargs`) остаются нативными.
     #[test]
-    fn test_rewrite_pipe_listing_producers_stay_native() {
-        for command in [
-            "ls | head -2",
-            "ls -la src | tail -3",
-            "find . -name '*.rs' | head -5",
-            "grep -rn foo . | head -3",
-            "wc -l *.rs | tail -1",
+    fn test_rewrite_pipe_window_producers_and_native_sinks() {
+        for (command, expected) in [
+            ("ls | head -2", "rtk ls | head -2"),
+            ("ls -la src | tail -3", "rtk ls -la src | tail -3"),
+            (
+                "find . -name '*.rs' | head -5",
+                "rtk find . -name '*.rs' | head -5",
+            ),
+            ("grep -rn foo . | head -3", "rtk grep -rn foo . | head -3"),
+            (
+                "rg -n \"fn \" crates | head -n 50",
+                "rtk rg -n \"fn \" crates | head -n 50",
+            ),
         ] {
-            assert_eq!(rewrite_command_no_prefixes(command, &[]), None, "{command}");
+            assert_eq!(
+                rewrite_command_no_prefixes(command, &[]),
+                Some(expected.into()),
+                "{command}"
+            );
+        }
+        for native_command in [
+            "wc -l *.rs | tail -1",
+            "rg -n \"fn \" crates | jq .",
+            "rg -n \"fn \" crates | awk '{print $1}'",
+            "rg -n \"fn \" crates | wc -l",
+            "find . -name '*.rs' | xargs echo",
+        ] {
+            assert_eq!(
+                rewrite_command_no_prefixes(native_command, &[]),
+                None,
+                "{native_command}"
+            );
         }
     }
 
@@ -7043,6 +7133,28 @@ mod tests {
         assert_eq!(
             collapse_line_continuations("git diff HEAD~1"),
             std::borrow::Cow::<str>::Borrowed("git diff HEAD~1"),
+        );
+    }
+
+    #[test]
+    fn test_collapse_line_continuations_quote_and_escape_aware() {
+        // Внутри одинарных кавычек `\<NL>` не трогается.
+        assert_eq!(
+            collapse_line_continuations("echo 'a\\\nb'"),
+            std::borrow::Cow::<str>::Borrowed("echo 'a\\\nb'")
+        );
+        // Экранированный слэш `\\<NL>` не является переносом строки.
+        assert_eq!(
+            collapse_line_continuations("echo foo\\\\\ngit status"),
+            std::borrow::Cow::<str>::Borrowed("echo foo\\\\\ngit status")
+        );
+        // Склейка слова `git\<NL>status` не вставляет пробел (в bash это `gitstatus`).
+        assert_eq!(collapse_line_continuations("git\\\nstatus"), "gitstatus");
+        assert_eq!(rewrite_command_no_prefixes("git\\\nstatus", &[]), None);
+        // Внутри двойных кавычек `\<NL>` просто удаляется без изменения соседних пробелов.
+        assert_eq!(
+            collapse_line_continuations("echo \"a\\\nb\""),
+            "echo \"ab\""
         );
     }
     // 1.1.0 (US-008, upstream 05e7f801 + 5e92ea47): the author's text between commands survives.

@@ -60,6 +60,7 @@ pub fn router(state: AppState, token: AuthToken) -> Router {
         .route("/v1/billing/receipts", post(api::provider_receipt))
         .route("/v1/operations", post(api::operation))
         .route("/v1/policy/events", post(api::policy_event))
+        .route("/v1/ledger/compact", post(api::ledger_compact))
         // 0.8.7: agtx Agent Observatory control. Every state change is here,
         // behind the daemon's bearer token; the public routes below only read.
         .route("/v1/agents/status", get(api::agents::agents_status))
@@ -2262,5 +2263,54 @@ exit 64
         assert!(larger.estimated_tokens <= 8_000);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ledger_compact_endpoint_requires_auth_and_returns_compaction_summary() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut config = Config {
+            data_dir: directory.path().join("data"),
+            ..Config::default()
+        };
+        config.engines.auto_start_icm = false;
+        config.engines.directory = Some(directory.path().join("missing-engines"));
+        let state = AppState::initialize(config)
+            .await
+            .expect("test state initializes");
+        let token = AuthToken::new(TOKEN.to_owned()).expect("test token is valid");
+        let app = router(state, token);
+
+        // Без токена авторизации запрос должен отклоняться с 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ledger/compact")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // С валидным bearer-токеном компакция выполняется через `LedgerWriter` и возвращает отчёт.
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/ledger/compact")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = to_bytes(ok.into_body(), 1_048_576).await.expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(payload["compacted"], serde_json::Value::Bool(true));
+        assert!(payload["reclaimed_bytes"].is_u64());
+        assert!(payload["after_bytes"].as_u64().is_some_and(|v| v > 0));
     }
 }

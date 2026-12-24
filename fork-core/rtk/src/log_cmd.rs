@@ -61,10 +61,10 @@ fn analyze_logs(content: &str) -> String {
     let mut error_counts: HashMap<String, usize> = HashMap::new();
     let mut warn_counts: HashMap<String, usize> = HashMap::new();
     let mut info_counts: HashMap<String, usize> = HashMap::new();
-    let mut other_counts: HashMap<String, usize> = HashMap::new();
+    // Храним `(count, first_original)` напрямую, чтобы избежать O(N) повторного сканирования.
+    let mut other_counts: HashMap<String, (usize, String)> = HashMap::new();
     let mut unique_errors: Vec<String> = Vec::new();
     let mut unique_warnings: Vec<String> = Vec::new();
-    let mut unique_other: Vec<String> = Vec::new();
 
     // Patterns to normalize log messages
     let timestamp_re =
@@ -106,11 +106,10 @@ fn analyze_logs(content: &str) -> String {
             *info_counts.entry(normalized).or_insert(0) += 1;
         } else {
             // Учитываем и сэмплируем неклассифицированные строки без ключевых слов уровня (#5282).
-            let count = other_counts.entry(normalized).or_insert(0);
-            if *count == 0 {
-                unique_other.push(line.to_string());
-            }
-            *count += 1;
+            let entry = other_counts
+                .entry(normalized)
+                .or_insert_with(|| (0, line.to_string()));
+            entry.0 += 1;
         }
     }
 
@@ -118,7 +117,7 @@ fn analyze_logs(content: &str) -> String {
     let total_errors: usize = error_counts.values().sum();
     let total_warnings: usize = warn_counts.values().sum();
     let total_info: usize = info_counts.values().sum();
-    let total_other: usize = other_counts.values().sum();
+    let total_other: usize = other_counts.values().map(|(c, _)| *c).sum();
 
     result.push("📊 Log Summary".to_string());
     result.push(format!(
@@ -224,30 +223,17 @@ fn analyze_logs(content: &str) -> String {
     }
 
     // Сэмпл неклассифицированных строк (#5282) — чтобы логи без уровней не пропадали бесследно.
-    if !unique_other.is_empty() {
+    if !other_counts.is_empty() {
         result.push("📝 OTHER (sample):".to_string());
 
         let mut other_list: Vec<_> = other_counts.iter().collect();
-        other_list.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        other_list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
 
-        for (normalized, count) in other_list.iter().take(5) {
-            let original = unique_other
-                .iter()
-                .find(|o| {
-                    &normalize_log_line(o, &timestamp_re, &uuid_re, &hex_re, &num_re, &path_re)
-                        == *normalized
-                })
-                .map(|s| s.as_str())
-                .unwrap_or(normalized);
+        for (_normalized, (count, original)) in other_list.iter().take(5) {
+            // Безопасное усечение по символам UTF-8 через общий helper `truncate`.
+            let truncated = crate::utils::truncate(original, 100);
 
-            let truncated = if original.len() > 100 {
-                let t: String = original.chars().take(97).collect();
-                format!("{}...", t)
-            } else {
-                original.to_string()
-            };
-
-            if **count > 1 {
+            if *count > 1 {
                 result.push(format!("   [×{}] {}", count, truncated));
             } else {
                 result.push(format!("   {}", truncated));

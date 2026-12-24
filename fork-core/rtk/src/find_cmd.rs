@@ -355,9 +355,8 @@ impl Skipped {
         if self.dirs == 0 && self.files == 0 {
             return None;
         }
-        let plural = |n: usize, one: &str, many: &str| {
-            format!("{n} {}", if n == 1 { one } else { many })
-        };
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut parts = Vec::new();
         if self.files > 0 {
             parts.push(plural(self.files, "matching file", "matching files"));
@@ -426,7 +425,14 @@ fn collect_matches(
     case_insensitive: bool,
     max_depth: Option<usize>,
 ) -> Vec<String> {
-    walk_matches(effective_pattern, path, file_type, case_insensitive, max_depth).0
+    walk_matches(
+        effective_pattern,
+        path,
+        file_type,
+        case_insensitive,
+        max_depth,
+    )
+    .0
 }
 
 /// Walk and also count what the walker pruned. (0.11.0, US-004)
@@ -685,6 +691,36 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Вычисляет общий префикс-каталог для набора путей (если все пути начинаются с `<prefix>/`).
+fn common_dir_prefix(dirs: &[String]) -> Option<String> {
+    if dirs.len() < 2 {
+        return None;
+    }
+    let first_parts: Vec<&str> = dirs[0].split('/').collect();
+    if first_parts.len() < 2 {
+        return None;
+    }
+    let mut shared_len = first_parts.len() - 1;
+    for dir in &dirs[1..] {
+        let parts: Vec<&str> = dir.split('/').collect();
+        shared_len = shared_len.min(parts.len());
+        let mut matched = 0;
+        while matched < shared_len && parts[matched] == first_parts[matched] {
+            matched += 1;
+        }
+        shared_len = matched;
+        if shared_len == 0 {
+            return None;
+        }
+    }
+    let prefix = first_parts[..shared_len].join("/");
+    if prefix.is_empty() || prefix == "." {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
 fn format_grouped_results(files: &[String], max_results: usize) -> String {
     let mut by_dir: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -704,10 +740,23 @@ fn format_grouped_results(files: &[String], max_results: usize) -> String {
 
     let mut dirs: Vec<_> = by_dir.keys().cloned().collect();
     dirs.sort();
+    for names in by_dir.values_mut() {
+        names.sort();
+    }
     let dirs_count = dirs.len();
     let total_files = files.len();
 
-    let mut body = format!("{}F {}D:\n\n", total_files, dirs_count);
+    // Выносим общий корневой каталог в заголовок, чтобы сохранить полную восстанавливаемость
+    // путей (heAdz0r/hzr#7) и не повторять его в каждой строке вывода.
+    let shared_root = common_dir_prefix(&dirs).filter(|prefix| {
+        let displayed_dirs = dirs.len().min(max_results);
+        (prefix.len() + 1) * displayed_dirs > prefix.len() + 3
+    });
+
+    let mut body = match &shared_root {
+        Some(root) => format!("{}F {}D {}/:\n", total_files, dirs_count, root),
+        None => format!("{}F {}D:\n\n", total_files, dirs_count),
+    };
 
     let mut displayed = 0;
     for dir in &dirs {
@@ -715,7 +764,17 @@ fn format_grouped_results(files: &[String], max_results: usize) -> String {
             break;
         }
         let files_in_dir = &by_dir[dir];
-        let dir_display = dir;
+        let dir_display = match &shared_root {
+            Some(root) => {
+                let prefix = format!("{root}/");
+                if dir == root {
+                    "."
+                } else {
+                    dir.strip_prefix(&prefix).unwrap_or(dir.as_str())
+                }
+            }
+            None => dir.as_str(),
+        };
         let remaining_budget = max_results - displayed;
         if files_in_dir.len() <= remaining_budget {
             body.push_str(&format!("{}/ {}\n", dir_display, files_in_dir.join(" ")));
@@ -1031,12 +1090,18 @@ mod tests {
     #[test]
     fn a_bare_directory_is_the_search_root_not_a_pattern() {
         let parsed = walk_args(&["src"]);
-        assert_eq!((parsed.path.as_str(), parsed.pattern.as_str()), ("src", "*"));
+        assert_eq!(
+            (parsed.path.as_str(), parsed.pattern.as_str()),
+            ("src", "*")
+        );
     }
 
     #[test]
     fn unmodelled_predicates_and_shapes_run_the_real_find() {
-        assert_eq!(native_args(&["src", "-path", "*a*"]), strings(&["src", "-path", "*a*"]));
+        assert_eq!(
+            native_args(&["src", "-path", "*a*"]),
+            strings(&["src", "-path", "*a*"])
+        );
         native_args(&["src", "tests", "-name", "*.rs"]);
         native_args(&["-L", ".", "-name", "*.rs"]);
         native_args(&[".", "-name", "*.rs", "-name", "*.py"]);
@@ -1057,7 +1122,11 @@ mod tests {
     fn legacy_syntax_needs_a_glob_that_names_nothing() {
         let parsed = walk_args(&["*.rs", "src", "-m", "10", "-t", "f"]);
         assert_eq!(
-            (parsed.pattern.as_str(), parsed.path.as_str(), parsed.max_results),
+            (
+                parsed.pattern.as_str(),
+                parsed.path.as_str(),
+                parsed.max_results
+            ),
             ("*.rs", "src", 10)
         );
         let native = native_args(&["*.rs", "src", "-exec", "echo", "{}", ";"]);
@@ -1081,7 +1150,10 @@ mod tests {
         assert_eq!(skipped, Skipped { dirs: 1, files: 1 });
         let note = skipped.note("find x -name \"*.rs\" -type f").unwrap();
         assert!(note.contains("1 matching file, 1 directory"), "{note}");
-        assert!(note.contains("hzr exec run 'find x -name \"*.rs\" -type f'"), "{note}");
+        assert!(
+            note.contains("hzr exec run 'find x -name \"*.rs\" -type f'"),
+            "{note}"
+        );
 
         // A dotfile pattern walks hidden entries instead of pruning them.
         let (dot, _) = walk_matches(".dot*", &root_str, "f", false, None);

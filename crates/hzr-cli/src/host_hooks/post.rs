@@ -66,6 +66,7 @@ impl PostToolFamily {
 struct Candidate<'a> {
     family: PostToolFamily,
     stdout: &'a str,
+    stderr: &'a str,
 }
 
 /// Строгий белый список команд для безопасной замены вывода в `PostToolUse`.
@@ -84,7 +85,7 @@ fn classify_candidate(host: HookHost, input: &Value) -> Option<Candidate<'_>> {
     if response.get("interrupted")?.as_bool()? || response.get("isImage")?.as_bool()? {
         return None;
     }
-    response.get("stderr")?.as_str()?;
+    let stderr = response.get("stderr")?.as_str()?;
     if response
         .get("exit_code")
         .is_some_and(|value| value.as_i64() != Some(0))
@@ -100,7 +101,11 @@ fn classify_candidate(host: HookHost, input: &Value) -> Option<Candidate<'_>> {
     if family == PostToolFamily::CargoTest && !is_valid_cargo_test_stdout(stdout) {
         return None;
     }
-    Some(Candidate { family, stdout })
+    Some(Candidate {
+        family,
+        stdout,
+        stderr,
+    })
 }
 
 /// Определяет семейство команды, исключая цепочки оболочки, перенаправления и управляемые команды `hzr`.
@@ -405,19 +410,99 @@ fn wrap_replacement(input: &Value, shown: String) -> Option<Value> {
 
 /// Локальное детерминированное сжатие для расширенных семейств (`bun test`, `vitest`, `pytest`,
 /// `go test`, `git diff`, `rg`/`grep`) с сохранением всех предупреждений, пропусков и итогов.
-fn summarize_local(family: PostToolFamily, stdout: &str) -> Option<String> {
+/// При любых признаках падения тестов, паники, гонки данных или ошибок в `stdout`/`stderr`
+/// возвращается `None` (fail-closed), даже если `exit_code` отсутствует в `tool_response`.
+fn summarize_local(family: PostToolFamily, stdout: &str, stderr: &str) -> Option<String> {
     match family {
         PostToolFamily::CargoTest => None,
-        PostToolFamily::BunTest => summarize_bun_test(stdout),
-        PostToolFamily::Vitest => summarize_vitest(stdout),
-        PostToolFamily::Pytest => summarize_pytest(stdout),
-        PostToolFamily::GoTest => summarize_go_test(stdout),
+        PostToolFamily::BunTest => summarize_bun_test(stdout, stderr),
+        PostToolFamily::Vitest => summarize_vitest(stdout, stderr),
+        PostToolFamily::Pytest => summarize_pytest(stdout, stderr),
+        PostToolFamily::GoTest => summarize_go_test(stdout, stderr),
         PostToolFamily::GitDiff => summarize_git_diff(stdout),
         PostToolFamily::Search => summarize_search_output(stdout),
     }
 }
 
-fn summarize_bun_test(stdout: &str) -> Option<String> {
+/// Проверяет, содержит ли строка ненулевой счётчик перед ключевым словом ошибки/провала
+/// (например, `1 fail`, `2 failed`, `3 errors`), игнорируя `0 fail` / `0 failed`.
+fn has_nonzero_failure_count(line: &str) -> bool {
+    let tokens: Vec<String> = line
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_ascii_lowercase())
+        .collect();
+    tokens.windows(2).any(|pair| {
+        pair[0].parse::<u64>().is_ok_and(|count| count > 0)
+            && matches!(
+                pair[1].as_str(),
+                "fail" | "fails" | "failed" | "failure" | "failures" | "error" | "errors"
+            )
+    })
+}
+
+/// Проверяет общие маркеры падения/паники/гонки данных в строке вывода тест-раннера.
+fn has_common_test_failure_line(trimmed: &str) -> bool {
+    if has_nonzero_failure_count(trimmed) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.contains("DATA RACE")
+        || trimmed.contains("panic:")
+        || trimmed.contains("=== FAILURES ===")
+        || trimmed.contains("=== ERRORS ===")
+        || trimmed.contains("--- FAIL:")
+        || trimmed.contains("Traceback (most recent call last)")
+        || trimmed.contains("AssertionError")
+        || lower.contains("fatal error:")
+        || lower.contains("segmentation fault")
+        || lower.contains("unhandledpromiserejection")
+        || lower.contains("[build failed]")
+        || lower.contains("[setup failed]")
+}
+
+/// Проверяет `stderr` тест-раннера на признаки провала, ошибки сборки, паники или гонки данных.
+/// Обычные предупреждения компилятора (`warning: ...`) не считаются провалом.
+fn has_stderr_failure_signal(stderr: &str) -> bool {
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if has_common_test_failure_line(trimmed) {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed == "FAIL"
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAIL\t")
+            || trimmed.starts_with("FAILED")
+            || trimmed.contains(" FAILED")
+            || trimmed.starts_with("(fail)")
+            || trimmed.starts_with("ERRORS")
+            || trimmed.starts_with("ERROR:")
+            || trimmed.starts_with("ERROR ")
+            || lower.starts_with("error:")
+            || lower.starts_with("error[")
+            || lower.contains("syntaxerror")
+            || lower.contains("typeerror")
+            || lower.contains("referenceerror")
+            || lower.contains("importerror")
+            || lower.contains("modulenotfounderror")
+            || lower.contains("compilation failed")
+            || lower.contains("build failed")
+            || lower.contains("cannot find module")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn summarize_bun_test(stdout: &str, stderr: &str) -> Option<String> {
+    if has_stderr_failure_signal(stderr) {
+        return None;
+    }
     let mut passed_lines = 0usize;
     let mut summaries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -426,6 +511,23 @@ fn summarize_bun_test(stdout: &str) -> Option<String> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        // Fail-closed при любом признаке падения или ошибки в `bun test`.
+        let lower = trimmed.to_ascii_lowercase();
+        if has_common_test_failure_line(trimmed)
+            || trimmed.starts_with("(fail)")
+            || trimmed.starts_with("✗ ")
+            || trimmed.starts_with("✖ ")
+            || trimmed.starts_with("× ")
+            || trimmed == "FAIL"
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAILED")
+            || trimmed.contains(" FAILED")
+            || trimmed.starts_with("ERRORS")
+            || lower.starts_with("error:")
+            || lower.contains("unhandled error")
+        {
+            return None;
         }
         if is_bun_pass_line(trimmed) {
             passed_lines += 1;
@@ -466,7 +568,10 @@ fn is_bun_summary_line(line: &str) -> bool {
         || line.contains("expect() calls")
 }
 
-fn summarize_vitest(stdout: &str) -> Option<String> {
+fn summarize_vitest(stdout: &str, stderr: &str) -> Option<String> {
+    if has_stderr_failure_signal(stderr) {
+        return None;
+    }
     let mut passed_lines = 0usize;
     let mut summaries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -475,6 +580,22 @@ fn summarize_vitest(stdout: &str) -> Option<String> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        // Fail-closed при любом признаке падения или необработанной ошибки в `vitest`.
+        if has_common_test_failure_line(trimmed)
+            || trimmed == "FAIL"
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAILED")
+            || trimmed.contains(" FAILED")
+            || trimmed.starts_with("× ")
+            || trimmed.starts_with("✖ ")
+            || trimmed.starts_with("✗ ")
+            || trimmed.starts_with("ERRORS")
+            || trimmed.starts_with("Errors ")
+            || trimmed.contains("Failed Tests")
+            || trimmed.contains("Unhandled Errors")
+        {
+            return None;
         }
         if trimmed.starts_with("✓ ")
             || trimmed.starts_with("✔ ")
@@ -508,7 +629,10 @@ fn summarize_vitest(stdout: &str) -> Option<String> {
     ))
 }
 
-fn summarize_pytest(stdout: &str) -> Option<String> {
+fn summarize_pytest(stdout: &str, stderr: &str) -> Option<String> {
+    if has_stderr_failure_signal(stderr) {
+        return None;
+    }
     let mut passed_lines = 0usize;
     let mut summaries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -518,6 +642,22 @@ fn summarize_pytest(stdout: &str) -> Option<String> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        // Fail-closed при любых провалах/ошибках в `pytest` (при этом `XFAIL`/`XPASS` допустимы).
+        if has_common_test_failure_line(trimmed)
+            || trimmed == "FAIL"
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAILED ")
+            || trimmed.contains(" FAILED")
+            || trimmed.ends_with(" FAILED")
+            || trimmed == "FAILED"
+            || trimmed.starts_with("ERROR ")
+            || trimmed.contains(" ERROR")
+            || trimmed.ends_with(" ERROR")
+            || trimmed.starts_with("ERRORS")
+            || trimmed.starts_with("E       ")
+        {
+            return None;
         }
         if trimmed.starts_with("===") && trimmed.ends_with("===") {
             in_warnings_section = trimmed.to_ascii_lowercase().contains("warning");
@@ -555,7 +695,10 @@ fn summarize_pytest(stdout: &str) -> Option<String> {
     ))
 }
 
-fn summarize_go_test(stdout: &str) -> Option<String> {
+fn summarize_go_test(stdout: &str, stderr: &str) -> Option<String> {
+    if has_stderr_failure_signal(stderr) {
+        return None;
+    }
     let mut passed_lines = 0usize;
     let mut summaries = Vec::new();
     let mut diagnostics = Vec::new();
@@ -564,6 +707,15 @@ fn summarize_go_test(stdout: &str) -> Option<String> {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        // Fail-closed при любом `--- FAIL:`, `FAIL`, `panic:` или `DATA RACE` в `go test`.
+        if has_common_test_failure_line(trimmed)
+            || trimmed == "FAIL"
+            || trimmed.starts_with("FAIL\t")
+            || trimmed.starts_with("FAIL ")
+            || trimmed.starts_with("FAILED")
+        {
+            return None;
         }
         if trimmed.starts_with("--- PASS:") {
             passed_lines += 1;
@@ -583,11 +735,7 @@ fn summarize_go_test(stdout: &str) -> Option<String> {
             summaries.push(trimmed);
             continue;
         }
-        if trimmed.starts_with("--- SKIP:")
-            || trimmed.starts_with("--- FAIL:")
-            || trimmed.starts_with("FAIL")
-            || is_notable_diagnostic(trimmed)
-        {
+        if trimmed.starts_with("--- SKIP:") || is_notable_diagnostic(trimmed) {
             diagnostics.push(raw_line);
         }
     }
@@ -645,6 +793,75 @@ fn format_test_summary(
     out
 }
 
+/// Разбирает путь из заголовка `diff --git ...`, корректно поддерживая как пути в кавычках
+/// (`"a/foo bar.rs" "b/foo bar.rs"`), так и неэкранированные пути с пробелами.
+fn parse_git_diff_header_path(rest: &str) -> String {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        let tokens = parse_git_diff_tokens(trimmed);
+        if let Some(second) = tokens.get(1) {
+            return second.strip_prefix("b/").unwrap_or(second).to_owned();
+        }
+    }
+    // Для неэкранированных путей с пробелами (`a/foo bar.rs b/foo bar.rs`) сначала ищем
+    // симметричное разбиение по `" b/"`, иначе берём последнее вхождение `" b/"`.
+    if let Some(without_a) = trimmed.strip_prefix("a/") {
+        for (idx, _) in without_a.match_indices(" b/") {
+            let left = &without_a[..idx];
+            let right = &without_a[idx + 3..];
+            if left == right {
+                return right.to_owned();
+            }
+        }
+        if let Some((_, right)) = without_a.rsplit_once(" b/") {
+            return right.to_owned();
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .nth(1)
+        .map(|p| p.strip_prefix("b/").unwrap_or(p))
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+/// Извлекает токены из строки заголовка `diff --git` с учётом двойных кавычек и escape-последовательностей.
+fn parse_git_diff_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut token = String::new();
+        if ch == '"' {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        token.push(escaped);
+                    }
+                } else if next == '"' {
+                    break;
+                } else {
+                    token.push(next);
+                }
+            }
+        } else {
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    break;
+                }
+                token.push(next);
+                chars.next();
+            }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
 fn summarize_git_diff(stdout: &str) -> Option<String> {
     let mut files: Vec<(String, usize, usize)> = Vec::new();
     let mut total_added = 0usize;
@@ -658,12 +875,7 @@ fn summarize_git_diff(stdout: &str) -> Option<String> {
             preview.push(truncate_chars(line, MAX_LINE_PREVIEW_CHARS));
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest
-                .split_whitespace()
-                .nth(1)
-                .map(|p| p.strip_prefix("b/").unwrap_or(p))
-                .unwrap_or(rest)
-                .to_owned();
+            let path = parse_git_diff_header_path(rest);
             files.push((path, 0, 0));
         } else if line.starts_with('+') && !line.starts_with("+++") {
             total_added += 1;
@@ -678,7 +890,9 @@ fn summarize_git_diff(stdout: &str) -> Option<String> {
         }
     }
 
-    if total_lines == 0 {
+    // Не заменяем вывод без заголовков `diff --git` (например, `--stat`, `--name-only`, `--numstat`),
+    // чтобы не выдавать ложную сводку `"0 files, +0 / -0 lines"`.
+    if total_lines == 0 || files.is_empty() {
         return None;
     }
 
@@ -690,15 +904,13 @@ fn summarize_git_diff(stdout: &str) -> Option<String> {
         total_lines,
         stdout.len()
     );
-    if !files.is_empty() {
-        out.push_str("Changed files:\n");
-        for (path, added, deleted) in files.iter().take(MAX_DIFF_FILES_SHOWN) {
-            out.push_str(&format!("  {path} (+{added}/-{deleted})\n"));
-        }
-        if files.len() > MAX_DIFF_FILES_SHOWN {
-            let omitted = files.len() - MAX_DIFF_FILES_SHOWN;
-            out.push_str(&format!("  ... +{omitted} more files\n"));
-        }
+    out.push_str("Changed files:\n");
+    for (path, added, deleted) in files.iter().take(MAX_DIFF_FILES_SHOWN) {
+        out.push_str(&format!("  {path} (+{added}/-{deleted})\n"));
+    }
+    if files.len() > MAX_DIFF_FILES_SHOWN {
+        let omitted = files.len() - MAX_DIFF_FILES_SHOWN;
+        out.push_str(&format!("  ... +{omitted} more files\n"));
     }
     out.push_str("Preview (first lines):\n");
     for line in preview {
@@ -811,7 +1023,7 @@ pub async fn replace_tool_output(config: &Config, input: &Value, host: HookHost)
             build_cargo_replacement(input, candidate.stdout, &result.stdout, &recovery, &digest)?
         }
         family => {
-            let summary = summarize_local(family, candidate.stdout)?;
+            let summary = summarize_local(family, candidate.stdout, candidate.stderr)?;
             let shown = format!(
                 "{MARKER_PREFIX}{} v1; transform={digest}; original stdout: {recovery}]\n{summary}",
                 family.slug()
@@ -1091,7 +1303,8 @@ mod tests {
         let bun_in = bash_post_input("bun test src/", bun_stdout);
         let bun_cand = classify_candidate(HookHost::Claude, &bun_in).expect("bun candidate");
         assert_eq!(bun_cand.family, PostToolFamily::BunTest);
-        let bun_sum = summarize_local(bun_cand.family, bun_cand.stdout).expect("bun summary");
+        let bun_sum = summarize_local(bun_cand.family, bun_cand.stdout, bun_cand.stderr)
+            .expect("bun summary");
         assert!(bun_sum.contains("200 passing test lines compacted"));
         assert!(bun_sum.contains("warn: experimental flag enabled"));
         assert!(bun_sum.contains("200 pass"));
@@ -1110,7 +1323,8 @@ mod tests {
             classify_candidate(HookHost::Claude, &vitest_in).expect("vitest candidate");
         assert_eq!(vitest_cand.family, PostToolFamily::Vitest);
         let vitest_sum =
-            summarize_local(vitest_cand.family, vitest_cand.stdout).expect("vitest summary");
+            summarize_local(vitest_cand.family, vitest_cand.stdout, vitest_cand.stderr)
+                .expect("vitest summary");
         assert!(vitest_sum.contains("180 passing test lines compacted"));
         assert!(vitest_sum.contains("Test Files  3 passed"));
         assert!(vitest_sum.contains("warning: deprecated matcher"));
@@ -1129,7 +1343,8 @@ mod tests {
             classify_candidate(HookHost::Claude, &pytest_in).expect("pytest candidate");
         assert_eq!(pytest_cand.family, PostToolFamily::Pytest);
         let pytest_sum =
-            summarize_local(pytest_cand.family, pytest_cand.stdout).expect("pytest summary");
+            summarize_local(pytest_cand.family, pytest_cand.stdout, pytest_cand.stderr)
+                .expect("pytest summary");
         assert!(pytest_sum.contains("180 passing test lines compacted"));
         assert!(pytest_sum.contains("SKIPPED (linux only)"));
         assert!(pytest_sum.contains("DeprecationWarning: old api"));
@@ -1147,7 +1362,8 @@ mod tests {
         let go_in = bash_post_input("go test -v ./...", go_stdout);
         let go_cand = classify_candidate(HookHost::Claude, &go_in).expect("go test candidate");
         assert_eq!(go_cand.family, PostToolFamily::GoTest);
-        let go_sum = summarize_local(go_cand.family, go_cand.stdout).expect("go test summary");
+        let go_sum = summarize_local(go_cand.family, go_cand.stdout, go_cand.stderr)
+            .expect("go test summary");
         assert!(go_sum.contains("180 passing test lines compacted"));
         assert!(go_sum.contains("--- SKIP: TestOptional"));
         assert!(go_sum.contains("ok  \tgithub.com/hzr/pkg"));
@@ -1172,8 +1388,8 @@ mod tests {
         let diff_in = bash_post_input("git diff main..HEAD", diff_stdout);
         let diff_cand = classify_candidate(HookHost::Claude, &diff_in).expect("git diff candidate");
         assert_eq!(diff_cand.family, PostToolFamily::GitDiff);
-        let diff_sum =
-            summarize_local(diff_cand.family, diff_cand.stdout).expect("git diff summary");
+        let diff_sum = summarize_local(diff_cand.family, diff_cand.stdout, diff_cand.stderr)
+            .expect("git diff summary");
         assert!(diff_sum.contains("25 files, +250 / -0 lines"));
         assert!(diff_sum.contains("src/file_0.rs (+10/-0)"));
         assert!(wrap_replacement(&diff_in, diff_sum).is_some());
@@ -1191,7 +1407,8 @@ mod tests {
         let rg_in = bash_post_input("rg -n \"matched_symbol\" crates/", rg_stdout);
         let rg_cand = classify_candidate(HookHost::Claude, &rg_in).expect("rg candidate");
         assert_eq!(rg_cand.family, PostToolFamily::Search);
-        let rg_sum = summarize_local(rg_cand.family, rg_cand.stdout).expect("rg summary");
+        let rg_sum =
+            summarize_local(rg_cand.family, rg_cand.stdout, rg_cand.stderr).expect("rg summary");
         assert!(rg_sum.contains("300 matching lines across 10 files"));
         assert!(rg_sum.contains("crates/hzr-cli/src/mod_0.rs: 30"));
         assert!(wrap_replacement(&rg_in, rg_sum).is_some());
@@ -1327,6 +1544,145 @@ mod tests {
         let cand = classify_candidate(HookHost::Claude, &input).expect("fixture value");
         assert!(
             build_cargo_replacement(&input, cand.stdout, cand.stdout, "recovery", "hash").is_none()
+        );
+    }
+
+    #[test]
+    fn failing_test_runners_fail_closed_even_without_exit_code() {
+        // bun test с `(fail)` и `1 fail` без поля `exit_code` в tool_response.
+        let bun_fail = format!(
+            "bun test v1.2.0\n{}\n(fail) suite > broken case [0.20ms]\n 199 pass\n 1 fail\n",
+            (0..199)
+                .map(|n| format!("(pass) suite > case number {n} [0.10ms]"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let bun_in = bash_post_input("bun test src/", bun_fail);
+        let bun_cand = classify_candidate(HookHost::Claude, &bun_in).expect("bun candidate");
+        assert!(summarize_local(bun_cand.family, bun_cand.stdout, bun_cand.stderr).is_none());
+
+        // vitest с `FAIL` и `1 failed` без `exit_code`.
+        let vitest_fail = format!(
+            "{}\n FAIL  src/broken.test.ts\n Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 179 passed (180)\n",
+            (0..179)
+                .map(|n| format!(" ✓ src/mod_{n}.test.ts (1 test) 2ms"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let vitest_in = bash_post_input("npx vitest run", vitest_fail);
+        let vitest_cand =
+            classify_candidate(HookHost::Claude, &vitest_in).expect("vitest candidate");
+        assert!(
+            summarize_local(vitest_cand.family, vitest_cand.stdout, vitest_cand.stderr).is_none()
+        );
+
+        // pytest с `=== FAILURES ===` и `1 failed` без `exit_code`.
+        let pytest_fail = format!(
+            "collected 180 items\n{}\ntests/test_core.py::test_bad FAILED [100%]\n=== FAILURES ===\nE       assert 1 == 2\n=== 1 failed, 179 passed in 1.20s ===\n",
+            (0..179)
+                .map(|n| format!("tests/test_core.py::test_case_{n} PASSED [ 50%]"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let pytest_in = bash_post_input("pytest -v", pytest_fail);
+        let pytest_cand =
+            classify_candidate(HookHost::Claude, &pytest_in).expect("pytest candidate");
+        assert!(
+            summarize_local(pytest_cand.family, pytest_cand.stdout, pytest_cand.stderr).is_none()
+        );
+
+        // go test с `--- FAIL:`, `panic:` и `DATA RACE` без `exit_code`.
+        let go_base = (0..180)
+            .map(|n| format!("=== RUN   TestCase{n}\n--- PASS: TestCase{n} (0.00s)"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for failure_tail in [
+            "\n--- FAIL: TestBroken (0.01s)\nFAIL\tgithub.com/hzr/pkg\t0.42s\n",
+            "\npanic: runtime error: invalid memory address\n",
+            "\nWARNING: DATA RACE\nWrite at 0x00c00001\n",
+        ] {
+            let go_in = bash_post_input("go test -v ./...", format!("{go_base}{failure_tail}"));
+            let go_cand = classify_candidate(HookHost::Claude, &go_in).expect("go candidate");
+            assert!(
+                summarize_local(go_cand.family, go_cand.stdout, go_cand.stderr).is_none(),
+                "must fail closed for {failure_tail}"
+            );
+        }
+
+        // Чистый stdout, но stderr содержит признак ошибки/паники -> fail-closed.
+        let passing_bun = format!(
+            "bun test v1.2.0\n{}\n 200 pass\n 0 fail\n",
+            (0..200)
+                .map(|n| format!("(pass) suite > case number {n} [0.10ms]"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(
+            summarize_local(
+                PostToolFamily::BunTest,
+                &passing_bun,
+                "error: AssertionError: expected true\n"
+            )
+            .is_none()
+        );
+        assert!(
+            summarize_local(
+                PostToolFamily::GoTest,
+                &format!("{go_base}\nPASS\nok\tgithub.com/hzr/pkg\t0.10s\n"),
+                "WARNING: DATA RACE\n"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn git_diff_stat_is_not_summarized_and_paths_with_spaces_are_parsed_cleanly() {
+        // `git diff --stat` не содержит заголовков `diff --git` и должен оставаться без изменений.
+        let stat_stdout = (0..250)
+            .map(|i| format!(" src/module_{i:03}/long_filename_component_{i}.rs | 12 ++++++------"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(stat_stdout.len() >= MIN_DIFF_SEARCH_STDOUT_BYTES);
+        let stat_in = bash_post_input("git diff --stat", stat_stdout);
+        let stat_cand = classify_candidate(HookHost::Claude, &stat_in).expect("stat candidate");
+        assert!(
+            summarize_local(stat_cand.family, stat_cand.stdout, stat_cand.stderr).is_none(),
+            "git diff --stat must return None instead of 0 files summary"
+        );
+
+        // Пути в кавычках и без кавычек с пробелами должны разбираться без обрезания по пробелу.
+        let spaced_diff = (0..25)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!(
+                        "diff --git \"a/src/dir {i}/foo bar.rs\" \"b/src/dir {i}/foo bar.rs\"\n--- \"a/src/dir {i}/foo bar.rs\"\n+++ \"b/src/dir {i}/foo bar.rs\"\n@@ -1,2 +1,10 @@\n{}\n",
+                        (0..10)
+                            .map(|l| format!("+pub fn quoted_{i}_{l}() -> usize {{ {l} }}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                } else {
+                    format!(
+                        "diff --git a/src/my dir/file {i}.rs b/src/my dir/file {i}.rs\n--- a/src/my dir/file {i}.rs\n+++ b/src/my dir/file {i}.rs\n@@ -1,2 +1,10 @@\n{}\n",
+                        (0..10)
+                            .map(|l| format!("+pub fn unquoted_{i}_{l}() -> usize {{ {l} }}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(spaced_diff.len() >= MIN_DIFF_SEARCH_STDOUT_BYTES);
+        let summary = summarize_git_diff(&spaced_diff).expect("spaced diff summary");
+        assert!(summary.contains("25 files, +250 / -0 lines"), "{summary}");
+        assert!(
+            summary.contains("src/dir 0/foo bar.rs (+10/-0)"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("src/my dir/file 1.rs (+10/-0)"),
+            "{summary}"
         );
     }
 }

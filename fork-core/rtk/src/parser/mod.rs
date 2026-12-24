@@ -333,7 +333,8 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_extract_json_object_crlf_prefix_and_indent() {
-        let input = "banner line 1\r\nbanner line 2\r\n  {\"ok\": true, \"count\": 7}\r\ntrailer\r\n";
+        let input =
+            "banner line 1\r\nbanner line 2\r\n  {\"ok\": true, \"count\": 7}\r\ntrailer\r\n";
         assert_eq!(
             extract_json_object(input),
             Some("{\"ok\": true, \"count\": 7}")

@@ -10,8 +10,8 @@
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use hzr_core::{
-    AgentEconomicsQuery, AgentSourceIdentity, Ledger, agent_task_label, load_pricing_catalog,
-    privacy_identity_hash,
+    AgentEconomicsQuery, AgentSourceIdentity, Ledger, agent_task_label,
+    load_pricing_catalog_layered, privacy_identity_hash,
 };
 use hzr_protocol::agents::{
     AGENT_API_SCHEMA_VERSION, AgentBoardPage, AgentBoardStatus, AgentCoverage, AgentEconomics,
@@ -491,8 +491,12 @@ pub async fn dashboard_agent_task(
         })
         .collect();
 
-    let catalog = load_pricing_catalog(state.config.billing.pricing_file.as_deref())
-        .map_err(|error| ApiError::internal(format!("pricing catalog unavailable: {error}")))?;
+    // Учитываем слоистый каталог цен: встроенный < `<data_dir>/pricing/catalog.json` < user override.
+    let catalog = load_pricing_catalog_layered(
+        &state.config.data_dir,
+        state.config.billing.pricing_file.as_deref(),
+    )
+    .map_err(|error| ApiError::internal(format!("pricing catalog unavailable: {error}")))?;
     let economics = ledger
         .agent_economics(
             AgentEconomicsQuery {
@@ -657,8 +661,12 @@ pub async fn dashboard_agent_economics(
             ..Default::default()
         }));
     };
-    let catalog = load_pricing_catalog(state.config.billing.pricing_file.as_deref())
-        .map_err(|error| ApiError::internal(format!("pricing catalog unavailable: {error}")))?;
+    // Учитываем слоистый каталог цен: встроенный < `<data_dir>/pricing/catalog.json` < user override.
+    let catalog = load_pricing_catalog_layered(
+        &state.config.data_dir,
+        state.config.billing.pricing_file.as_deref(),
+    )
+    .map_err(|error| ApiError::internal(format!("pricing catalog unavailable: {error}")))?;
     if let Some(task_id) = query.task_id.as_deref() {
         let task = ledger
             .agent_task(task_id)

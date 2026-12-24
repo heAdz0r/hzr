@@ -91,7 +91,12 @@ fn write_stats(output: &mut impl Write, report: &StatsReport, color: bool) -> io
     )?;
 
     write_last_session(output, report, color)?; // 0.11.2: what the latest session did, first
-    write_economics(output, &report.economics, color)?;
+    write_economics(
+        output,
+        &report.economics,
+        report.raw_public_estimate.as_ref(),
+        color,
+    )?;
     write_local_reduction(output, report, color)?;
     write_optimizer_bypass(output, report, color)?;
     write_evasion(output, report, color)?;
@@ -258,6 +263,7 @@ fn format_duration(seconds: u64) -> String {
 fn write_economics(
     output: &mut impl Write,
     economics: &EconomicsReport,
+    raw_public_estimate: Option<&hzr_core::RawPublicEstimate>,
     color: bool,
 ) -> io::Result<()> {
     writeln!(output)?;
@@ -294,24 +300,55 @@ fn write_economics(
     }
     write_rule(output, '╰', '┴', '╯', &columns)?;
 
+    let estimate_stale = raw_public_estimate.is_some_and(|estimate| estimate.stale);
+    let estimate_age_days = raw_public_estimate.and_then(|estimate| estimate.catalog_age_days);
     if let Some(pricing) = &economics.pricing {
         writeln!(
             output,
             "   {} / {} / {} / {} · basis={}",
             pricing.harness, pricing.provider, pricing.model, pricing.method, pricing.pricing_basis
         )?;
+        // Отображаем явный индикатор устаревшего каталога, если `stale` выставлен
+        // в `PricingIdentity` или в `raw_public_estimate`.
+        let is_stale = pricing.stale || estimate_stale;
+        let age_days = pricing.catalog_age_days.or(estimate_age_days);
+        let stale_suffix = if is_stale {
+            age_days.map_or_else(
+                || " · STALE CATALOG".to_owned(),
+                |days| format!(" · STALE CATALOG ({days}d old)"),
+            )
+        } else {
+            String::new()
+        };
         writeln!(
             output,
             "   {}",
             style(
                 &format!(
-                    "catalog={} retrieved={}",
+                    "catalog={} retrieved={}{stale_suffix}",
                     pricing.price_table_identity, pricing.retrieved_at
                 ),
-                "2;37",
+                if is_stale { "1;33" } else { "2;37" },
                 color
             )
         )?;
+        if is_stale {
+            writeln!(
+                output,
+                "   {}",
+                style(
+                    "pricing catalog is stale; run `hzr billing update` to refresh public list prices",
+                    "1;33",
+                    color
+                )
+            )?;
+        }
+    } else if estimate_stale {
+        let stale_note = estimate_age_days.map_or_else(
+            || "STALE CATALOG: pricing catalog is stale; run `hzr billing update` to refresh public list prices".to_owned(),
+            |days| format!("STALE CATALOG ({days}d old): pricing catalog is stale; run `hzr billing update` to refresh public list prices"),
+        );
+        writeln!(output, "   {}", style(&stale_note, "1;33", color))?;
     }
     if let Some(reason) = &economics.unavailable_reason {
         writeln!(output, "   potential value unavailable: {reason}")?;
@@ -2488,6 +2525,8 @@ mod tests {
                 pricing_basis: "input".into(),
                 price_table_identity: "hzr-public-api-pricing-2026-09-05-v1".into(),
                 retrieved_at: "2026-09-05".into(),
+                stale: false,
+                catalog_age_days: None,
             }),
             unavailable_reason: None,
             delivery_qualifier: None,
@@ -2533,5 +2572,44 @@ mod tests {
             "an unpriced scope states that it is unpriced rather than showing a zero"
         );
         assert_aligned(&rendered);
+    }
+
+    #[test]
+    fn economics_surfaces_stale_catalog_indicator_and_update_remedy() {
+        let mut report = report(LedgerSummary::default(), Vec::new());
+        report.economics.pricing = Some(PricingIdentity {
+            harness: "claude_code".into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-5".into(),
+            method: "standard".into(),
+            pricing_basis: "input".into(),
+            price_table_identity: "hzr-public-api-pricing-2026-09-05-v1".into(),
+            retrieved_at: "2026-09-05".into(),
+            stale: true,
+            catalog_age_days: Some(120),
+        });
+        report.economics.unavailable_reason = None;
+
+        let stale_rendered = render(&report);
+        assert!(
+            stale_rendered.contains("STALE CATALOG (120d old)"),
+            "{stale_rendered}"
+        );
+        assert!(
+            stale_rendered.contains("hzr billing update"),
+            "{stale_rendered}"
+        );
+        assert_aligned(&stale_rendered);
+
+        // При свежем каталоге предупреждение об устаревании не выводится.
+        if let Some(pricing) = report.economics.pricing.as_mut() {
+            pricing.stale = false;
+            pricing.catalog_age_days = None;
+        }
+        let fresh_rendered = render(&report);
+        assert!(
+            !fresh_rendered.contains("STALE CATALOG"),
+            "{fresh_rendered}"
+        );
     }
 }

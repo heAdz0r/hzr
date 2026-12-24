@@ -264,11 +264,11 @@ verify_matches_repository \
   '
 )
 
-"${HZR_BINARY_ROOT}/hzr" --version | grep -Fx "hzr 0.13.0" >/dev/null
+"${HZR_BINARY_ROOT}/hzr" --version | grep -Fx "hzr 0.13.1" >/dev/null
 "${HZR_ENGINE_ROOT}/grepai" version | grep -F "1.2.0" >/dev/null
 "${HZR_ENGINE_ROOT}/icm" --version | grep -F "0.11.9" >/dev/null
 "${HZR_NODE_BINARY}" --version | grep -Fx "v22.17.1" >/dev/null
-"${HZR_ENGINE_ROOT}/rtk" --version | grep -Fx "rtk 1.4.0-fork.1" >/dev/null
+"${HZR_ENGINE_ROOT}/rtk" --version | grep -Fx "rtk 1.4.0-fork.2" >/dev/null
 
 HZR_SMOKE_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/hzr-bundle-smoke.XXXXXX")"
 HZR_DAEMON_PID=""
@@ -393,7 +393,7 @@ HZR_DOCTOR_JSON="$(
 HZR_FORK_VERSION="$(
   "${HZR_BINARY_ROOT}/hzr" --config "${HZR_SMOKE_CONFIG}" rtk -- --version
 )"
-if [[ "${HZR_FORK_VERSION}" != "rtk 1.4.0-fork.1" ]]; then
+if [[ "${HZR_FORK_VERSION}" != "rtk 1.4.0-fork.2" ]]; then
   echo "assembled HZR-to-fork passthrough failed: ${HZR_FORK_VERSION}" >&2
   exit 1
 fi
@@ -401,7 +401,7 @@ fi
 HZR_COMPAT_FORK_VERSION="$(
   "${HZR_BINARY_ROOT}/rtk" --version
 )"
-if [[ "${HZR_COMPAT_FORK_VERSION}" != "rtk 1.4.0-fork.1" ]]; then
+if [[ "${HZR_COMPAT_FORK_VERSION}" != "rtk 1.4.0-fork.2" ]]; then
   echo "bin/rtk argv0 compatibility routing failed: ${HZR_COMPAT_FORK_VERSION}" >&2
   exit 1
 fi
@@ -432,7 +432,7 @@ fi
 
 "${HZR_NODE_BINARY}" -e '
   const report = JSON.parse(process.argv[1]);
-if (report.protocol_version !== 1 || report.hzr_version !== "0.13.0") {
+if (report.protocol_version !== 1 || report.hzr_version !== "0.13.1") {
     console.error("assembled daemon protocol/version mismatch", report);
     process.exit(1);
   }
@@ -441,7 +441,7 @@ if (report.protocol_version !== 1 || report.hzr_version !== "0.13.0") {
     process.exit(1);
   }
   const rtk = report.engines.find((engine) => engine.name === "rtk");
-  if (!rtk || rtk.version !== "1.4.0-fork.1" || rtk.state.toLowerCase() !== "ready") {
+  if (!rtk || rtk.version !== "1.4.0-fork.2" || rtk.state.toLowerCase() !== "ready") {
     console.error("assembled daemon did not load exact fork-core", rtk);
     process.exit(1);
   }
@@ -472,7 +472,7 @@ if (report.protocol_version !== 1 || report.hzr_version !== "0.13.0") {
     fetch(`${endpoint}/v1/dashboard`).then(async (response) => {
       const report = await response.json();
       const ids = new Set(report.services.map((service) => service.id));
-if (response.status !== 200 || report.hzr_version !== "0.13.0" ||
+if (response.status !== 200 || report.hzr_version !== "0.13.1" ||
           !["hzrd", "rtk", "icm", "grepai"].every((id) => ids.has(id))) {
         throw new Error(`visualizer dashboard contract failed: ${JSON.stringify(report)}`);
       }

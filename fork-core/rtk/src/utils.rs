@@ -295,6 +295,9 @@ pub fn make_raw(stdout: impl AsRef<str>, stderr: impl AsRef<str>) -> String {
     let stderr = stderr.as_ref();
     if stderr.trim().is_empty() {
         stdout.to_string()
+    } else if stdout.is_empty() {
+        // Не добавляем лишний ведущий перевод строки при пустом stdout.
+        stderr.to_string()
     } else {
         format!("{}\n{}", stdout, stderr)
     }
@@ -636,6 +639,11 @@ mod tests {
     #[test]
     fn test_make_raw_both_empty() {
         assert_eq!(make_raw("", ""), "");
+    }
+
+    #[test]
+    fn test_make_raw_empty_stdout_preserves_stderr_without_leading_newline() {
+        assert_eq!(make_raw("", "err\n"), "err\n");
     }
 }
 

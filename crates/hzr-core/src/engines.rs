@@ -90,7 +90,7 @@ mod tests {
         assert_eq!(icm.patches, ["patches/icm/0.11.9-exit-with-parent.patch"]);
         assert_eq!(
             icm.patch_sha256,
-            ["a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323"]
+            ["c1c3cbce074cf3c517a302f76fedfb9968267b80156b8571ef6690ca4ae5005c"]
         );
 
         let caveman_code = manifest

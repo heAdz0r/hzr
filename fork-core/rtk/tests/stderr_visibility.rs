@@ -12,9 +12,15 @@ fn stderr_only_failures_stay_visible_with_their_exit_code() {
     let dir = tempfile::tempdir().expect("temp dir");
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for tool in ["go", "next", "bun", "pnpm", "ruff", "pytest", "mypy", "tsc", "cargo", "npx"] {
+    for tool in [
+        "go", "next", "bun", "pnpm", "ruff", "pytest", "mypy", "tsc", "cargo", "npx",
+    ] {
         let path = bin.join(tool);
-        std::fs::write(&path, format!("#!/bin/sh\necho '{MARKER} {tool}' >&2\nexit 2\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{MARKER} {tool}' >&2\nexit 2\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = format!("{}:/usr/bin:/bin", bin.display());
@@ -46,6 +52,9 @@ fn stderr_only_failures_stay_visible_with_their_exit_code() {
         );
         assert_eq!(out.status.code(), Some(2), "rtk {case:?}: {text}");
         assert!(text.contains(MARKER), "rtk {case:?} lost stderr: {text}");
-        assert!(!text.contains("Success"), "rtk {case:?} claimed success: {text}");
+        assert!(
+            !text.contains("Success"),
+            "rtk {case:?} claimed success: {text}"
+        );
     }
 }

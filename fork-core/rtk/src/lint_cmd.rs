@@ -1,5 +1,5 @@
-use crate::stream::RelayedOutput; // 0.11.0 (US-007): relay signals while capturing
 use crate::ruff_cmd;
+use crate::stream::RelayedOutput; // 0.11.0 (US-007): relay signals while capturing
 use crate::tracking;
 use crate::utils::{package_manager_exec, truncate};
 use anyhow::{Context, Result};

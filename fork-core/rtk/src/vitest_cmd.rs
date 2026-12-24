@@ -334,15 +334,16 @@ fn run_vitest(args: &[String], verbose: u8) -> Result<()> {
     cmd.args(&effective_args.args);
     // Vitest 5 пишет JSON-отчёт в файл: используем RAII-страж для временного файла
     // и не создаём его на `--help`/`--version`/passthrough или при явном `--outputFile`.
-    let report_guard = (!effective_args.passthrough && !has_explicit_output_file(args)).then(|| {
-        TempReportGuard(std::env::temp_dir().join(format!(
+    let report_guard =
+        (!effective_args.passthrough && !has_explicit_output_file(args)).then(|| {
+            TempReportGuard(std::env::temp_dir().join(format!(
             "rtk-vitest-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         )))
-    });
+        });
     if let Some(guard) = &report_guard {
         cmd.arg(format!("--outputFile.json={}", guard.0.display()));
     }
@@ -401,9 +402,9 @@ fn run_vitest(args: &[String], verbose: u8) -> Result<()> {
     };
     let rendered = render_test_output(&filtered, &combined, "vitest_run", exit_code);
     let shown = if effective_args.passthrough || filtered.is_parse_failure {
-        crate::guard::never_worse(&combined, &rendered)
+        crate::guard::never_worse_for_exit(&combined, &rendered, exit_code)
     } else {
-        crate::guard::never_worse_rendered(&combined, &rendered)
+        crate::guard::never_worse_rendered_for_exit(&combined, &rendered, exit_code)
     };
     if !shown.is_empty() {
         if shown.ends_with('\n') {
@@ -479,9 +480,9 @@ fn build_vitest_effective_args(args: &[String]) -> EffectiveVitestArgs {
 
 /// The caller named where reports go: `--outputFile`, `--outputFile=…`, `--outputFile.json…`.
 fn has_explicit_output_file(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--outputFile" || a.starts_with("--outputFile=") || a.starts_with("--outputFile."))
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        a == "--outputFile" || a.starts_with("--outputFile=") || a.starts_with("--outputFile.")
+    })
 }
 
 fn has_explicit_vitest_reporter(args: &[String]) -> bool {
@@ -581,7 +582,9 @@ mod tests {
             ParseResult::Full(result) => {
                 assert_eq!(result.failed, 1);
                 assert_eq!(result.failures[0].file_path, "/p/broken.test.ts");
-                assert!(result.failures[0].error_message.contains("Failed to load url"));
+                assert!(result.failures[0]
+                    .error_message
+                    .contains("Failed to load url"));
             }
             _ => panic!("expected a full parse"),
         }
@@ -767,7 +770,8 @@ Scope: all 6 workspace projects
 
     #[test]
     fn test_vitest_parse_failure_preserves_combined_stderr() {
-        let filtered = format_test_output("", "Error: Failed to resolve import './missing'", false, 0);
+        let filtered =
+            format_test_output("", "Error: Failed to resolve import './missing'", false, 0);
         assert!(filtered.is_parse_failure);
         assert!(filtered.text.contains("Failed to resolve import"));
     }

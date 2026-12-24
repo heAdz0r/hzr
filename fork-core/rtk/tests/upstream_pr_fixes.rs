@@ -8,8 +8,16 @@ use std::process::{Command, Output};
 use tempfile::{tempdir, TempDir};
 
 fn git(cwd: &Path, args: &[&str]) -> Output {
-    let out = Command::new("git").args(args).current_dir(cwd).output().expect("git");
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     out
 }
 
@@ -74,8 +82,20 @@ fn add_reports_what_this_invocation_did() {
     // A bare `git add` stages nothing (rtk used to run `git add .`).
     let bare = rtk_in(dir.path(), &dir, &["git", "add"]);
     let staged = git(dir.path(), &["diff", "--cached", "--name-only"]);
-    assert!(staged.stdout.is_empty(), "bare add staged {:?}", staged.stdout);
-    assert_eq!(bare.status.code(), Command::new("git").arg("add").current_dir(dir.path()).status().unwrap().code());
+    assert!(
+        staged.stdout.is_empty(),
+        "bare add staged {:?}",
+        staged.stdout
+    );
+    assert_eq!(
+        bare.status.code(),
+        Command::new("git")
+            .arg("add")
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .code()
+    );
 
     let dry = rtk_in(dir.path(), &dir, &["git", "add", "--dry-run", "d/f.txt"]);
     assert_eq!(String::from_utf8_lossy(&dry.stdout).trim(), "add 'd/f.txt'");
@@ -86,7 +106,10 @@ fn add_reports_what_this_invocation_did() {
     assert!(first.status.success());
     assert!(first.stdout.is_empty() && first.stderr.is_empty());
     let staged_after = git(dir.path(), &["diff", "--cached", "--name-only"]);
-    assert_eq!(String::from_utf8_lossy(&staged_after.stdout).trim(), "d/f.txt");
+    assert_eq!(
+        String::from_utf8_lossy(&staged_after.stdout).trim(),
+        "d/f.txt"
+    );
     let again = rtk_in(dir.path(), &dir, &["git", "add", "d/f.txt"]);
     assert!(again.status.success());
     assert!(again.stdout.is_empty() && again.stderr.is_empty());
@@ -134,7 +157,10 @@ fn gh_help_is_passed_through() {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains(&format!("gh help for: pr {sub} --help")), "{text}");
+        assert!(
+            text.contains(&format!("gh help for: pr {sub} --help")),
+            "{text}"
+        );
         assert!(!text.contains("ok "), "{text}");
     }
 }
@@ -156,11 +182,16 @@ fn curl_forwards_stdin_bodies() {
             if let Some(head_end) = text.find("\r\n\r\n") {
                 let len = text
                     .lines()
-                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.trim().parse::<usize>().unwrap()))
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .map(|v| v.trim().parse::<usize>().unwrap())
+                    })
                     .unwrap_or(0);
                 if request.len() >= head_end + 4 + len {
                     let body = request[head_end + 4..head_end + 4 + len].to_vec();
-                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                     stream.write_all(reply.as_bytes()).unwrap();
                     stream.write_all(&body).unwrap();
                     return body;
@@ -179,7 +210,12 @@ fn curl_forwards_stdin_bodies() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"stdin-body").unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"stdin-body")
+        .unwrap();
     let out = child.wait_with_output().unwrap();
     assert_eq!(server.join().unwrap(), b"stdin-body");
     assert!(String::from_utf8_lossy(&out.stdout).contains("stdin-body"));
@@ -214,6 +250,9 @@ fn vitest_reports_render_as_summaries() {
         assert_eq!(out.status.code(), Some(1), "{label}");
         assert!(text.contains("PASS (1) FAIL (1)"), "{label}: {text}");
         assert!(text.contains("expected 2 to be 3"), "{label}: {text}");
-        assert!(!text.contains("numTotalTests"), "{label} leaked the raw report: {text}");
+        assert!(
+            !text.contains("numTotalTests"),
+            "{label} leaked the raw report: {text}"
+        );
     }
 }

@@ -31,7 +31,8 @@ pub fn run(args: &[String], verbose: u8) -> Result<()> {
     // 0.11.0 (US-008): "Errors: 0" beside a non-zero exit is a false pass; the exit
     // guard falls back to the failure evidence, stderr included.
     let exit_code = crate::stream::status_to_exit_code(output.status);
-    let filtered = crate::guard::guard_exit(&raw, exit_code, "next build", &filter_next_build(&raw));
+    let filtered =
+        crate::guard::guard_exit(&raw, exit_code, "next build", &filter_next_build(&raw));
 
     println!("{}", filtered);
 

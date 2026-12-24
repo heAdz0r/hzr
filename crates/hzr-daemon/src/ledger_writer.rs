@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use hzr_core::{
     AgentApplyContext, AgentGap, AgentSnapshotApplied, AgentSourceIdentity,
     AgentUsageImportOutcome, DetailedOperationAttribution, FidelityAllowance, FidelitySessionUsage,
-    Ledger, LedgerError, LedgerRecord, OperationAttribution, OperationChannel,
-    OperationMeasurement, OperationRoute, PricingCatalog, PrivacyPseudonymizer,
+    Ledger, LedgerCompactionReport, LedgerError, LedgerRecord, OperationAttribution,
+    OperationChannel, OperationMeasurement, OperationRoute, PricingCatalog, PrivacyPseudonymizer,
     PrivacySafeFidelityOperation, ProviderEconomicReceipt, ProviderReceiptRecordResult,
     privacy_identity_hash,
 };
@@ -135,6 +135,10 @@ enum WriteCommand {
         reservation: FidelityReservation,
         pre_spawn_proven: bool,
         reply: oneshot::Sender<Result<(), LedgerWriterError>>,
+    },
+    /// Безопасная компакция SQLite (`normalize_project_scopes` + `VACUUM`) через единый писатель.
+    Compact {
+        reply: oneshot::Sender<Result<LedgerCompactionReport, LedgerError>>,
     },
 }
 
@@ -1111,6 +1115,9 @@ impl LedgerWriter {
                             }
                             let _ = reply.send(result);
                         }
+                        WriteCommand::Compact { reply } => {
+                            let _ = reply.send(ledger.compact());
+                        }
                     }
                 }
             })
@@ -1479,6 +1486,17 @@ impl LedgerWriter {
             .map_err(|_| LedgerWriterError::Unavailable)?;
         result.await.map_err(|_| LedgerWriterError::Unavailable)??;
         Ok(())
+    }
+
+    /// Выполняет компакцию (`VACUUM` + WAL checkpoint) в потоке единого писателя БД,
+    /// исключая конкуренцию и ошибки `SQLITE_BUSY` при работающем `hzrd`.
+    pub async fn compact(&self) -> Result<LedgerCompactionReport, LedgerWriterError> {
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .send(WriteCommand::Compact { reply })
+            .await
+            .map_err(|_| LedgerWriterError::Unavailable)?;
+        Ok(result.await.map_err(|_| LedgerWriterError::Unavailable)??)
     }
 }
 
@@ -2029,5 +2047,36 @@ mod tests {
         assert_eq!(summary.policy_attempts, 1);
         let encoded = serde_json::to_string(&summary).expect("JSON");
         assert!(!encoded.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn compact_serializes_through_single_ledger_writer() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("ledger.sqlite");
+        let writer = LedgerWriter::open(&path).expect("ledger writer");
+        writer
+            .record(LedgerRecord {
+                trace_id: TraceId::new(),
+                provider: None,
+                model: None,
+                usage: Usage::default(),
+                turns: 1,
+                retries: 0,
+                latency_ms: 1,
+                outcome: "accepted".into(),
+                policy_version: env!("CARGO_PKG_VERSION").into(),
+                cost_microusd: None,
+                project_path: "/work/compact-demo".into(),
+            })
+            .await
+            .expect("record write");
+
+        let report = writer.compact().await.expect("compact through writer");
+        assert!(report.after_bytes > 0);
+        let summary = Ledger::open(&path)
+            .expect("reader")
+            .summary()
+            .expect("summary");
+        assert_eq!(summary.tasks, 1);
     }
 }

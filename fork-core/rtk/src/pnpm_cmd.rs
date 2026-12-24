@@ -261,7 +261,6 @@ fn extract_outdated_text(output: &str) -> Option<DependencyState> {
     }
 }
 
-
 #[derive(Debug, Clone)]
 pub enum PnpmCommand {
     List { depth: usize },
@@ -367,6 +366,32 @@ fn run_list(depth: usize, args: &[String], verbose: u8) -> Result<()> {
     Ok(())
 }
 
+/// Форматирует вывод `pnpm outdated` с защитой от ложного зелёного статуса при ненулевом коде выхода.
+fn render_outdated_display(
+    data: &DependencyState,
+    mode: FormatMode,
+    combined: &str,
+    exit_code: i32,
+) -> String {
+    if data.outdated_count == 0 {
+        // При ненулевом коде выхода и 0 устаревших пакетов (например пустой `{}` + ошибка в stderr)
+        // нельзя печатать "All packages up-to-date ✓" — передаём через guard_exit.
+        return if exit_code == 0 {
+            "All packages up-to-date ✓".to_string()
+        } else {
+            crate::guard::guard_exit(combined, exit_code, "pnpm outdated", "")
+        };
+    }
+    let filtered = data.format(mode);
+    // Для `pnpm outdated` код возврата 1 означает штатное наличие устаревших пакетов;
+    // любой другой ненулевой код возврата (2, 127 и т.д.) проверяем через guard_exit.
+    if exit_code == 0 || exit_code == 1 {
+        filtered
+    } else {
+        crate::guard::guard_exit(combined, exit_code, "pnpm outdated", &filtered)
+    }
+}
+
 fn run_outdated(args: &[String], verbose: u8) -> Result<()> {
     let timer = tracking::TimedExecution::start();
 
@@ -379,7 +404,9 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<()> {
         cmd.arg(arg);
     }
 
-    let output = cmd.output_relayed().context("Failed to run pnpm outdated")?;
+    let output = cmd
+        .output_relayed()
+        .context("Failed to run pnpm outdated")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let combined = crate::utils::make_raw(&stdout, &stderr);
@@ -403,13 +430,8 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<()> {
             if verbose > 0 {
                 eprintln!("pnpm outdated (Tier 1: Full JSON parse)");
             }
-            let filtered = data.format(mode);
-            let display = if filtered.trim().is_empty() {
-                "All packages up-to-date ✓".to_string()
-            } else {
-                filtered
-            };
-            let shown = crate::guard::never_worse_rendered(&combined, &display);
+            let display = render_outdated_display(&data, mode, &combined, exit_code);
+            let shown = crate::guard::never_worse_rendered_for_exit(&combined, &display, exit_code);
             if !shown.is_empty() {
                 println!("{}", shown);
             }
@@ -419,13 +441,8 @@ fn run_outdated(args: &[String], verbose: u8) -> Result<()> {
             if verbose > 0 {
                 emit_degradation_warning("pnpm outdated", &warnings.join(", "));
             }
-            let filtered = data.format(mode);
-            let display = if filtered.trim().is_empty() {
-                "All packages up-to-date ✓".to_string()
-            } else {
-                filtered
-            };
-            let shown = crate::guard::never_worse_rendered(&combined, &display);
+            let display = render_outdated_display(&data, mode, &combined, exit_code);
+            let shown = crate::guard::never_worse_rendered_for_exit(&combined, &display, exit_code);
             if !shown.is_empty() {
                 println!("{}", shown);
             }
@@ -541,9 +558,9 @@ fn filter_pnpm_install(output: &str) -> String {
         if in_box {
             box_buffer.push(line.to_string());
             if trimmed.starts_with('╰') {
-                let is_update_notifier = box_buffer
-                    .iter()
-                    .any(|box_line| crate::utils::strip_ansi(box_line).contains("Update available"));
+                let is_update_notifier = box_buffer.iter().any(|box_line| {
+                    crate::utils::strip_ansi(box_line).contains("Update available")
+                });
                 if !is_update_notifier {
                     result.append(&mut box_buffer);
                 } else {
@@ -708,5 +725,44 @@ Done in 1.2s
     #[test]
     fn test_pnpm_install_empty_input_returns_empty() {
         assert_eq!(filter_pnpm_install(""), "");
+    }
+
+    #[test]
+    fn test_pnpm_outdated_nonzero_exit_never_renders_up_to_date() {
+        let empty_state = DependencyState {
+            total_packages: 0,
+            outdated_count: 0,
+            dependencies: Vec::new(),
+        };
+        assert_eq!(
+            render_outdated_display(&empty_state, FormatMode::Compact, "", 0),
+            "All packages up-to-date ✓"
+        );
+        let failed = render_outdated_display(
+            &empty_state,
+            FormatMode::Compact,
+            "ERR_PNPM_NO_PKG_MANIFEST",
+            1,
+        );
+        assert!(
+            failed.contains("pnpm outdated: failed (exit 1)"),
+            "{failed}"
+        );
+        assert!(!failed.contains("All packages up-to-date"), "{failed}");
+
+        // При exit 1 и непустом списке устаревших пакетов сохраняем отчёт.
+        let outdated_state = DependencyState {
+            total_packages: 1,
+            outdated_count: 1,
+            dependencies: vec![Dependency {
+                name: "express".into(),
+                current_version: "4.18.2".into(),
+                latest_version: Some("4.19.0".into()),
+                wanted_version: Some("4.18.2".into()),
+                dev_dependency: false,
+            }],
+        };
+        let report = render_outdated_display(&outdated_state, FormatMode::Compact, "{}", 1);
+        assert!(report.contains("1 outdated packages"), "{report}");
     }
 }

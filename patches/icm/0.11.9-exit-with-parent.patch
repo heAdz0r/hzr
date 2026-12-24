@@ -2,7 +2,7 @@ diff --git a/crates/icm-cli/src/main.rs b/crates/icm-cli/src/main.rs
 index e99811a..088a6ff 100644
 --- a/crates/icm-cli/src/main.rs
 +++ b/crates/icm-cli/src/main.rs
-@@ -2471,6 +2471,26 @@ fn http_client_log_allowed(meta: &tracing::Metadata<'_>) -> bool {
+@@ -2471,6 +2471,29 @@ fn http_client_log_allowed(meta: &tracing::Metadata<'_>) -> bool {
      !(meta.target().starts_with("ureq") && *meta.level() > tracing::Level::INFO)
  }
  
@@ -17,6 +17,9 @@ index e99811a..088a6ff 100644
 +            let current = unsafe { libc::getppid() } as u32;
 +            if current != parent {
 +                eprintln!("icm: launcher process {parent} exited; shutting down");
++                // SAFETY: raising SIGTERM on the current process triggers graceful shutdown.
++                unsafe { libc::raise(libc::SIGTERM) };
++                std::thread::sleep(std::time::Duration::from_secs(3));
 +                std::process::exit(0);
 +            }
 +            std::thread::sleep(std::time::Duration::from_secs(2));
@@ -29,7 +32,7 @@ index e99811a..088a6ff 100644
  fn main() -> Result<()> {
      // Reset SIGPIPE to default so piped commands (e.g. `icm export | head`)
      // don't panic on broken pipe.
-@@ -2494,6 +2514,16 @@ fn main() -> Result<()> {
+@@ -2494,6 +2517,16 @@ fn main() -> Result<()> {
      }
  
      let cli = Cli::parse();

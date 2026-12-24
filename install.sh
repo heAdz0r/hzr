@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-HZR_VERSION="${HZR_VERSION:-0.13.0}"
+HZR_VERSION="${HZR_VERSION:-0.13.1}"
 HZR_REPOSITORY="${HZR_REPOSITORY:-heAdz0r/hzr}"
 HZR_INSTALL_ROOT="${HZR_INSTALL_ROOT:-${HOME}/.local/share/hzr}"
 HZR_BIN_DIR="${HZR_BIN_DIR:-${HOME}/.local/bin}"
@@ -381,6 +381,14 @@ hzr_note "hzr, hzrd, rtk -> ${HZR_BIN_DIR}"
 hzr_step "Registering this project and starting the background service"
 hzr_note "initializing the current workspace registry"
 hzr_run "Registering the workspace" "${HZR_INSTALL_ROOT}/current/bin/hzr" init --if-needed --quiet --skip-service
+if [ "${HZR_INSTALL_SERVICE}" = "1" ]; then
+  # Переустановка описания сервиса перезапускает уже работающий демон после смены `current`,
+  # а при первой установке запускает его. Выполняем шаг до `hzr install --force`, чтобы
+  # избежать повторного перезапуска: `hzr install` проверит `ensure_running_if_installed()`
+  # и пропустит уже актуальную активную службу.
+  hzr_note "installing or restarting the background daemon service"
+  hzr_run "Starting the background service" "${HZR_INSTALL_ROOT}/current/bin/hzr" daemon service install
+fi
 if [ "${HZR_INSTALL_HOOKS}" = "1" ]; then
   hzr_note "installing agent hooks and instructions"
   if [ "${HZR_PROJECT_ONLY}" = "1" ]; then
@@ -396,13 +404,6 @@ if [ "${HZR_INSTALL_HOOKS}" = "1" ]; then
       hzr_run "Configuring agent integration" "${HZR_INSTALL_ROOT}/current/bin/hzr" install --force --skip-service
     fi
   fi
-fi
-if [ "${HZR_INSTALL_SERVICE}" = "1" ]; then
-  # Reinstalling the definition restarts an already-running daemon after `current`
-  # changes, while also starting it on a first install. This keeps the live UI and
-  # API on the exact bundle that was just verified above.
-  hzr_note "installing or restarting the background daemon service"
-  hzr_run "Starting the background service" "${HZR_INSTALL_ROOT}/current/bin/hzr" daemon service install
 fi
 
 prune_hzr_versions "${HZR_INSTALL_ROOT}/versions" "${HZR_VERSION_ROOT}"

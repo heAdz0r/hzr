@@ -371,7 +371,11 @@ fn classify_candidate(
         if options.prune_missing_and_ephemeral && is_ephemeral_temp_path(root) {
             return Some(PruneReason::EphemeralRoot);
         }
-        if options.prune_linked_agent_worktrees && has_index_dir && is_linked_agent_worktree(root) {
+        if options.prune_linked_agent_worktrees
+            && has_index_dir
+            && is_linked_agent_worktree(root)
+            && (age_days >= options.older_than_days || !root.exists())
+        {
             return Some(PruneReason::LinkedAgentWorktree);
         }
         if options.prune_missing_and_ephemeral && !is_external_volume_path(root) && !root.exists() {
@@ -388,10 +392,13 @@ fn classify_candidate(
     None
 }
 
-/// На macOS каталоги под `/Volumes/...` могут быть временно отмонтированным внешним диском —
-/// не считаем их удалёнными корнями при автоматической очистке.
+/// На macOS (`/Volumes`) и Linux (`/mnt`, `/media`, `/run/media`) каталоги могут находиться
+/// на временно отмонтированном внешнем диске — не считаем их удалёнными корнями при очистке.
 fn is_external_volume_path(path: &Path) -> bool {
     path.starts_with(Path::new("/Volumes"))
+        || path.starts_with(Path::new("/mnt"))
+        || path.starts_with(Path::new("/media"))
+        || path.starts_with(Path::new("/run/media"))
 }
 
 fn read_real_subdirs(
@@ -792,5 +799,64 @@ mod tests {
             );
             assert!(!report.warnings.is_empty());
         }
+    }
+
+    #[test]
+    fn external_volume_paths_cover_macos_and_linux_mount_prefixes() {
+        for external in [
+            "/Volumes/ExternalDrive/repo",
+            "/mnt/usb/project",
+            "/media/alice/ssd/project",
+            "/run/media/alice/ssd/project",
+        ] {
+            assert!(
+                super::is_external_volume_path(Path::new(external)),
+                "{external} must be recognized as external volume"
+            );
+        }
+        for local in [
+            "/Users/alice/project",
+            "/home/alice/project",
+            "/mnt_custom/project",
+            "/run/user/1000/project",
+        ] {
+            assert!(
+                !super::is_external_volume_path(Path::new(local)),
+                "{local} must not be treated as external volume"
+            );
+        }
+    }
+
+    #[test]
+    fn linked_agent_worktree_respects_older_than_days_while_root_exists() {
+        let temp = tempdir().expect("temp dir");
+        // Существующий каталог связанного worktree агента.
+        let existing_worktree = temp.path().join("repo/.claude/worktrees/active-agent");
+        fs::create_dir_all(&existing_worktree).expect("create active worktree");
+        let missing_worktree = Path::new("/Users/test/repo/.claude/worktrees/deleted-agent");
+
+        let options = IndexGcOptions {
+            older_than_days: 7,
+            dry_run: true,
+            // Отключаем эфемерный фильтр, т.к. tempdir лежит в системном `/tmp`/`/var/folders`.
+            prune_missing_and_ephemeral: false,
+            prune_linked_agent_worktrees: true,
+        };
+
+        // Свежий существующий worktree (age_days = 2 < 7) не должен попадать под очистку.
+        assert_eq!(
+            super::classify_candidate(Some(&existing_worktree), true, 2, &options),
+            None
+        );
+        // Устаревший существующий worktree (age_days = 7 >= 7) подлежит очистке.
+        assert_eq!(
+            super::classify_candidate(Some(&existing_worktree), true, 7, &options),
+            Some(PruneReason::LinkedAgentWorktree)
+        );
+        // Удалённый с диска worktree очищается сразу независимо от возраста.
+        assert_eq!(
+            super::classify_candidate(Some(missing_worktree), true, 0, &options),
+            Some(PruneReason::LinkedAgentWorktree)
+        );
     }
 }

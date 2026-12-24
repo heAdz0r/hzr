@@ -108,7 +108,10 @@ mod tests {
         let direct = tmp.path().join("sub/c.json");
         let dotted = tmp.path().join("sub/../sub/./c.json");
         assert_eq!(lock_path_for(&direct), lock_path_for(&dotted));
-        assert_ne!(lock_path_for(&direct), lock_path_for(&tmp.path().join("d.json")));
+        assert_ne!(
+            lock_path_for(&direct),
+            lock_path_for(&tmp.path().join("d.json"))
+        );
     }
 
     #[test]

@@ -130,7 +130,9 @@ fn bash_dispatch_proxy_route_never_hides_the_agent_command_inside_dash_c() {
         assert!(!managed.contains(" -c "), "{command} was hidden: {managed}");
         let last = managed.lines().last().expect("invocation line");
         assert!(
-            last == command || last.ends_with(&format!(" proxy {command}")),
+            last == command
+                || last.ends_with(&format!(" proxy -- {command}"))
+                || last.ends_with(&format!(" proxy {command}")),
             "{command} is not visible to the host: {last}"
         );
     }

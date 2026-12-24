@@ -24,7 +24,7 @@ use crate::release_version;
 /// is what let a stale bundle look current: the public binary can be new while every
 /// engine underneath it is still the previous release's.
 const VERIFIED_ENGINES: [(&str, &[&str], &str); 6] = [
-    ("rtk", &["--version"], "1.4.0-fork.1"), // 0.13.0: синхронизация с upstream RTK v1.4.0
+    ("rtk", &["--version"], "1.4.0-fork.2"), // 0.13.1: оптимизации фильтров и фиксы безопасности форк-движка
     ("grepai", &["version"], "1.2.0"),       // 1.1.0: grepai 1.2.0
     ("icm", &["--version"], "0.11.9"),
     ("node", &["--version"], "22.17.1"),

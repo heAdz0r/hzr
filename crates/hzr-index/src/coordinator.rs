@@ -180,11 +180,6 @@ impl IndexCoordinator {
         Ok(workspace)
     }
 
-    /// Удаляет закэшированный воркспейс из памяти координатора (например, после GC или миграции).
-    pub async fn evict_workspace(&self, root: &Path) {
-        self.workspaces.lock().await.remove(root);
-    }
-
     pub async fn workspace_for_builtin_search(&self, start: &Path) -> Result<Workspace> {
         Workspace::discover_managed_fast(
             start,

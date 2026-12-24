@@ -57,7 +57,11 @@ fn log_limit_is_announced_only_when_older_commits_exist() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success());
     assert!(text.contains("10 most recent commits shown"), "{text}");
-    assert_eq!(text.lines().filter(|l| l.contains("commit ")).count(), 10, "{text}");
+    assert_eq!(
+        text.lines().filter(|l| l.contains("commit ")).count(),
+        10,
+        "{text}"
+    );
 
     let explicit = rtk(&long, &["log", "-n", "3"]);
     assert!(!String::from_utf8_lossy(&explicit.stdout).contains("most recent commits"));
@@ -75,10 +79,21 @@ fn show_with_oneline_and_patch_reports_the_requested_commit() {
     let dir = repo(3);
     let out = rtk(&dir, &["show", "--oneline", "-p", "HEAD~1"]);
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(text.contains("file2.txt"), "{text}");
-    assert!(!text.contains("file3.txt"), "HEAD leaked into the output: {text}");
-    assert_eq!(text.matches("commit 2").count(), 1, "header repeated: {text}");
+    assert!(
+        !text.contains("file3.txt"),
+        "HEAD leaked into the output: {text}"
+    );
+    assert_eq!(
+        text.matches("commit 2").count(),
+        1,
+        "header repeated: {text}"
+    );
 }
 
 #[test]
@@ -114,7 +129,9 @@ fn diff_failure_is_the_callers_own_error() {
 #[test]
 fn blob_show_windows_only_large_utf8_blobs() {
     let dir = repo(1);
-    let big: String = (0..3000).map(|i| format!("line {i} of a large generated file\n")).collect();
+    let big: String = (0..3000)
+        .map(|i| format!("line {i} of a large generated file\n"))
+        .collect();
     fs::write(dir.path().join("big.txt"), &big).unwrap();
     fs::write(dir.path().join("latin.txt"), b"caf\xe9\n".repeat(8000)).unwrap();
     fs::create_dir_all(dir.path().join("sub")).unwrap();
@@ -128,14 +145,21 @@ fn blob_show_windows_only_large_utf8_blobs() {
     assert!(text.starts_with("line 0 of"), "{}", &text[..40]);
     let last = text.lines().last().unwrap();
     assert!(last.contains("lines 1-400 of 3000"), "{last}");
-    assert!(last.contains("hzr exec run 'git show HEAD:big.txt'"), "{last}");
+    assert!(
+        last.contains("hzr exec run 'git show HEAD:big.txt'"),
+        "{last}"
+    );
 
     for args in [
         &["show", "HEAD:latin.txt"][..],
         &["show", "HEAD:sub"][..],
         &["show", "HEAD:missing.txt"][..],
     ] {
-        let native = Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+        let native = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
         let got = rtk(&dir, args);
         assert_eq!(got.stdout, native.stdout, "{args:?}");
         assert_eq!(got.stderr, native.stderr, "{args:?}");
@@ -158,7 +182,10 @@ fn blob_show_windows_only_large_utf8_blobs() {
     assert!(by_peel.status.success());
     let by_peel_text = String::from_utf8_lossy(&by_peel.stdout);
     assert!(by_peel_text.starts_with("line 0 of"), "{by_peel_text}");
-    assert!(by_peel_text.contains("lines 1-400 of 3000"), "{by_peel_text}");
+    assert!(
+        by_peel_text.contains("lines 1-400 of 3000"),
+        "{by_peel_text}"
+    );
 }
 
 #[test]

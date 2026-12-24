@@ -4029,11 +4029,24 @@ mod rgai_arg_tests {
     #[test]
     fn strip_leading_global_flags_skips_rtk_flags_in_fallback() {
         let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let args = owned(&["-vv", "--ultra-compact", "--js-runner", "bunx", "make", "all"]);
-        assert_eq!(strip_leading_global_flags(&args), &owned(&["make", "all"])[..]);
+        let args = owned(&[
+            "-vv",
+            "--ultra-compact",
+            "--js-runner",
+            "bunx",
+            "make",
+            "all",
+        ]);
+        assert_eq!(
+            strip_leading_global_flags(&args),
+            &owned(&["make", "all"])[..]
+        );
 
         let args2 = owned(&["--verbose", "--skip-env", "write", "patch"]);
-        assert_eq!(strip_leading_global_flags(&args2), &owned(&["write", "patch"])[..]);
+        assert_eq!(
+            strip_leading_global_flags(&args2),
+            &owned(&["write", "patch"])[..]
+        );
     }
 
     #[test]
@@ -4058,5 +4071,27 @@ mod rgai_arg_tests {
             }
             _ => panic!("expected Commands::Cargo"),
         }
+    }
+
+    #[test]
+    fn proxy_parses_double_dash_hyphen_command_and_keeps_help_probe() {
+        // После `--` даже аргумент `--help` передаётся в `Commands::Proxy`, а не перехватывается clap.
+        let cli = Cli::try_parse_from(["rtk", "proxy", "--", "--help"])
+            .expect("rtk proxy -- --help must parse as Proxy command");
+        match cli.command {
+            Commands::Proxy { args } => {
+                assert_eq!(args, vec![OsString::from("--help")]);
+            }
+            _ => panic!("expected Commands::Proxy"),
+        }
+
+        // Без `--` `rtk proxy --help` по-прежнему печатает справку для probe контракта hzr-exec.
+        let err = match Cli::try_parse_from(["rtk", "proxy", "--help"]) {
+            Err(err) => err,
+            Ok(_) => panic!("rtk proxy --help must render help for adapter probe"),
+        };
+        let rendered = err.to_string();
+        assert!(rendered.contains("rtk proxy"), "{rendered}");
+        assert!(rendered.contains("without filtering"), "{rendered}");
     }
 }

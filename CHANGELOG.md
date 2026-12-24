@@ -4,6 +4,101 @@ All notable HZR changes are documented here. HZR follows semantic versioning whi
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-24
+
+### Security
+
+- Closed `permissions.rs` line-continuation `Allow` bypasses (`echo "$\<NL>(...)"`
+  and ANSI-C quote continuations) by evaluating `contains_unattestable_construct`
+  and `ansi_c_quote_defeats_lexer` across all continuation variants and using
+  quote/escape-aware `bash_join_continuations` in pattern matching.
+- Closed double-quoted `sh -c "git \\<NL>push"` `Deny` bypass by unescaping
+  double-quoted wrapper payloads before continuation checks.
+- Blocked `RTK_*`, `HZR_*`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `CDPATH`, and
+  `IFS` in `export` shell-prefix unwrapping and enforced valid POSIX identifier
+  matching, preventing `export RTK_DISABLED=1 && ...` and
+  `export HZR_RAW_FIDELITY=1 ... && ...` from being rewritten.
+- Hardened `hzr billing update` with `.https_only(true)`, bounded redirects (5),
+  and streaming chunk reads capped at 1 MiB before buffering in memory; pointed
+  the default catalog URL to the stable `data/pricing/latest.json` endpoint.
+- Added `O_NOFOLLOW` to `hzr-index` registration lock opening on Unix to close
+  the symlink TOCTOU window, and passed `--` after `rtk proxy` in `hzr-exec`.
+
+### Fixed
+
+- **macOS & Linux service upgrades (`service.rs`, `install.sh`):**
+  - Fixed macOS `launchctl bootstrap` exit 5 during upgrades by running
+    `launchctl bootout` before writing the updated plist/binary, polling
+    `launchctl print` until teardown completes, writing the LaunchAgent plist
+    with explicit `0o644` permissions, retrying transient exit 5 with backoff,
+    and capturing/restoring both plist and `service/hzrd` inside
+    `InitTransaction`.
+  - Fixed Linux `systemd` upgrades so `hzr daemon service install` restarts an
+    already-running `hzrd` (`daemon-reload` + `enable` + `restart`) and
+    `ensure_running_if_installed()` detects unit-file drift on Linux as well as
+    macOS.
+  - Eliminated duplicate service restarts in `install.sh`.
+- **`PostToolUse` fail-closed safety (`host_hooks/post.rs`):**
+  - Made `bun test`, `vitest`, `pytest`, and `go test` summarizers fail closed
+    on any failure, error, panic, data race, or non-zero fail count in `stdout`
+    or `stderr` even when `exit_code` is omitted from `tool_response`.
+  - Fixed `git diff` summarizer returning `"0 files, +0 / -0 lines"` on
+    `--stat`/`--name-only` output and fixed parsing of quoted/space-containing
+    paths.
+- **Install & memory CLI regressions:**
+  - Preserved git-tracked `AGENTS.md` and `CLAUDE.md` managed blocks during
+    `hzr install --force --workspace <repo>` (`preserve_tracked_shared = true`)
+    without leaving `.hzr-backup-*` files in tracked repositories.
+  - Fixed `hzr memory recall --expand <ID>` under the 4K default recall budget
+    and aligned CLI `--max-tokens` bounds (`1..=16000`) with MCP.
+- **Daemon, SQLite ledger & index reliability:**
+  - Moved `PRAGMA busy_timeout=5000` ahead of `PRAGMA journal_mode=WAL` in
+    `Ledger::open`, ensured `normalize_project_scopes` keeps the longest scope
+    chain per project, aligned legacy `E1` detection with `fork-core/rtk`, and
+    added `POST /v1/ledger/compact` (serialized through `LedgerWriter`) so
+    `hzr doctor --fix` compacts `hzr.sqlite` safely while `hzrd` is running.
+  - Fixed `exec_jobs` `UsageCache` spilled-output double-counting in
+    `note_output_directory` and enforced `RACY_FS_WINDOW` in `write_record`.
+  - Updated ICM `0.11.9` parent-watchdog patch to send `SIGTERM` for graceful
+    SQLite WAL shutdown with a 3-second fallback before `exit(0)`.
+  - Added Linux external mount prefixes (`/mnt`, `/media`, `/run/media`) and
+    `--older-than` age checks for `LinkedAgentWorktree` in `hzr index gc`;
+    aligned `fleet_reconcile` with `is_ephemeral_temp_path`.
+  - Switched Daemon Agent Economics endpoints to `load_pricing_catalog_layered`,
+    enforced strict `YYYY-MM-DD` date parsing and alias-promotion handling in
+    `billing.rs`, and surfaced stale-catalog warnings in `hzr stats` and
+    dashboard ROI qualifiers.
+  - Fixed `caveman-code` bridge stdin size guard to measure UTF-8 bytes instead
+    of UTF-16 code units.
+- **`fork-core/rtk` (`1.4.0-fork.2`) stability & bug fixes:**
+  - Fixed UTF-8 char-boundary panic in `cargo nextest` count parsing.
+  - Fixed bare `git branch` / `git branch -a` returning exit `0` with empty
+    output when git fails.
+  - Preserved `guard_exit` failure notices on silent non-zero exits, recognized
+    `timeout`/`timed out` in `guard::looks_failed`, and fixed `pnpm outdated`
+    false-green output on non-zero exit.
+  - Fixed engine-aware short-flag parsing in `search.rs::show_file`, generalized
+    BusyBox/BSD `grep` fallback to any non-zero exit, and fixed quote/escape
+    preservation in `registry.rs::collapse_line_continuations`.
+
+### Changed
+
+- **Benchmark-driven filter efficiency (`fork-core/rtk 1.4.0-fork.2`):**
+  - Across a 36-command head-to-head benchmark vs upstream RTK `v1.4.0`
+    (30,000-char host-visible cap), HZR `0.13.1` achieves **43.1%** host-visible
+    byte reduction vs **31.9%** for upstream RTK `v1.4.0` with **0** never-worse
+    violations.
+  - Compacted `ls -la` (`2,283 B → 921 B`), failing `pytest` (`898 B → 331 B`),
+    failing/passing `bun test` (`1,067 B → 389 B`, `73 B → 54 B`), clean
+    `cargo clippy` (`74 B → 30 B`), clean `cargo check` (`74 B → 16 B`), passing
+    `cargo test` (`66 B → 40 B`), `go build`/`go test` failing, and `find`
+    (`843 B → 794 B`).
+  - Removed extra footer bytes from exact `head`/`tail` windows
+    (`1,785 B → 1,742 B`).
+  - Enabled safe rewriting of read-only search/listing producers (`rg`, `grep`,
+    `find`, `ls`) piped to pure line-windowing sinks (`head`, `tail`, `cat`),
+    cutting `rg ... | head` output by 42%.
+
 ## [0.13.0] - 2026-12-24
 
 ### Security

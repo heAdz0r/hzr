@@ -18,8 +18,7 @@ fn sigterm_flushes_captured_output_and_dies_by_the_signal() {
         "#!/bin/sh\necho 'error: before signal'\nsleep 30\n",
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_rtk"))
         .arg("err")
@@ -39,9 +38,20 @@ fn sigterm_flushes_captured_output_and_dies_by_the_signal() {
     }
     let status = child.wait().expect("wait rtk");
     let mut stdout = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
 
-    assert!(started.elapsed() < Duration::from_secs(10), "rtk hung on the grandchild");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "rtk hung on the grandchild"
+    );
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
-    assert!(stdout.contains("error: before signal"), "captured output lost: {stdout:?}");
+    assert!(
+        stdout.contains("error: before signal"),
+        "captured output lost: {stdout:?}"
+    );
 }

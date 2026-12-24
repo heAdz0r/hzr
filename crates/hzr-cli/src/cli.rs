@@ -900,7 +900,7 @@ pub enum MemoryCommand {
         #[arg(long, default_value_t = 10, value_parser = parse_limit)]
         limit: usize,
         /// Hard token budget for recalled memories (default 4000, max 16000)
-        #[arg(long, value_name = "TOKENS")]
+        #[arg(long, value_name = "TOKENS", value_parser = parse_memory_recall_max_tokens)]
         max_tokens: Option<usize>,
         /// Print the complete record for one returned memory id
         #[arg(long, value_name = "ID")]
@@ -1298,6 +1298,19 @@ fn parse_limit(value: &str) -> Result<usize, String> {
         Ok(parsed)
     } else {
         Err("limit must be between 1 and 100".into())
+    }
+}
+
+/// Валидация `--max-tokens` для `hzr memory recall` в единых пределах с MCP (`1..=16000`).
+fn parse_memory_recall_max_tokens(value: &str) -> Result<usize, String> {
+    let max = hzr_protocol::HARD_MAX_MEMORY_RECALL_MAX_TOKENS;
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("max-tokens must be an integer between 1 and {max}"))?;
+    if (1..=max).contains(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(format!("max-tokens must be between 1 and {max}"))
     }
 }
 
@@ -2324,5 +2337,37 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_cli_memory_recall_validates_max_tokens_bounds() {
+        for valid in ["1", "4000", "16000"] {
+            let parsed =
+                Cli::try_parse_from(["hzr", "memory", "recall", "decision", "--max-tokens", valid])
+                    .expect("valid max-tokens");
+            assert!(matches!(
+                parsed.command,
+                Command::Memory {
+                    command: super::MemoryCommand::Recall {
+                        max_tokens: Some(_),
+                        ..
+                    }
+                }
+            ));
+        }
+        for invalid in ["0", "16001", "not-a-number"] {
+            assert!(
+                Cli::try_parse_from([
+                    "hzr",
+                    "memory",
+                    "recall",
+                    "decision",
+                    "--max-tokens",
+                    invalid,
+                ])
+                .is_err(),
+                "must reject --max-tokens {invalid}"
+            );
+        }
     }
 }

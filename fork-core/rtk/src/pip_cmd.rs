@@ -131,7 +131,12 @@ fn run_outdated(
 
     // 0.11.0: rtk injected the JSON format; the exit guard keeps a failure visible.
     let code = crate::stream::status_to_exit_code(output.status);
-    let summary = crate::guard::guard_exit(&raw, code, "pip list --outdated", &filter_pip_outdated(&stdout));
+    let summary = crate::guard::guard_exit(
+        &raw,
+        code,
+        "pip list --outdated",
+        &filter_pip_outdated(&stdout),
+    );
     let filtered = crate::guard::never_worse_rendered(&raw, &summary).to_string();
     println!("{}", filtered);
 

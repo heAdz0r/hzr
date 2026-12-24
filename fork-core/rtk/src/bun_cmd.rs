@@ -50,8 +50,13 @@ pub fn run(args: &[String], verbose: u8, skip_env: bool) -> Result<()> {
     }
 
     // 0.11.0 (US-008): "✓ bun … errors: 0" beside a non-zero exit is a false pass.
-    let rendered = crate::guard::guard_exit(&raw, exit_code, "bun", &render_bun_output(args, &raw, verbose));
-    let shown = crate::guard::never_worse(&raw, &rendered);
+    let rendered = crate::guard::guard_exit(
+        &raw,
+        exit_code,
+        "bun",
+        &render_bun_output(args, &raw, verbose),
+    );
+    let shown = crate::guard::never_worse_for_exit(&raw, &rendered, exit_code);
 
     if let Some(hint) = crate::tee::tee_and_hint(&raw, "bun", exit_code) {
         println!("{}\n{}", shown, hint);
@@ -73,32 +78,63 @@ pub fn run(args: &[String], verbose: u8, skip_env: bool) -> Result<()> {
     Ok(())
 }
 
-/// `bun test`'s own report: passing lines, the version banner, blank lines and
-/// file headers left empty go; failures with their code frames, skipped/todo
-/// lines and the tally stay. (0.11.0, US-009, upstream f4ac0cc/950e772) The
-/// generic summary looked for vitest's "Tests N passed" and rendered "✓ bun
-/// test … errors: 0" for a failing bun run.
+/// Определяет строку с фрагментом исходника bun (`1 | ...`) или указателем ошибки (`    ^`).
+fn is_bun_source_frame(line: &str) -> bool {
+    let t = line.trim();
+    if !t.is_empty() && t.bytes().all(|b| b == b'^') {
+        return true;
+    }
+    if let Some((num, _)) = t.split_once(" |") {
+        let num = num.trim();
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Строка `N expect() calls` в итоговой сводке `bun test`.
+fn is_bun_expect_calls(line: &str) -> bool {
+    let t = line.trim();
+    t.split_once(' ').is_some_and(|(n, rest)| {
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with("expect() call")
+    })
+}
+
+/// Фильтр вывода `bun test`: убирает строки `(pass)`, баннер версии, многострочные
+/// фрагменты исходников (`1 | ...`, `^`) и шумную строку `N expect() calls`, сохраняя
+/// имена упавших тестов, ошибки/Expected/Received, `at <file:line:col>` и итоговую сводку.
 fn filter_bun_test(output: &str) -> String {
     let cleaned = crate::utils::strip_ansi(output);
     let lines: Vec<&str> = cleaned
         .lines()
         .filter(|line| {
             let t = line.trim();
-            !t.is_empty() && !t.starts_with("(pass)") && !t.starts_with("bun test v")
+            !t.is_empty()
+                && !t.starts_with("(pass)")
+                && !t.starts_with("bun test v")
+                && !is_bun_source_frame(line)
+                && !is_bun_expect_calls(line)
         })
         .collect();
     let is_file_header = |line: &str| {
         !line.starts_with(char::is_whitespace) && line.ends_with(':') && !line.contains(' ')
     };
-    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut kept: Vec<String> = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
-        // A file whose every test passed leaves its header with nothing under it.
+        // Файл без упавших тестов оставляет пустой заголовок — пропускаем его.
         let empty_header = is_file_header(line)
-            && lines.get(i + 1).is_none_or(|next| {
-                is_file_header(next) || is_bun_tally(next)
-            });
+            && lines
+                .get(i + 1)
+                .is_none_or(|next| is_file_header(next) || is_bun_tally(next));
         if !empty_header {
-            kept.push(line);
+            let trimmed_start = line.trim_start();
+            // Сжимаем чрезмерный отступ `      at <anonymous> ...` до 2 пробелов.
+            if trimmed_start.starts_with("at ") && line.len() - trimmed_start.len() > 2 {
+                kept.push(format!("  {}", trimmed_start));
+            } else {
+                kept.push((*line).to_string());
+            }
         }
     }
     if kept.is_empty() {
@@ -383,9 +419,14 @@ error: expect(received).toBe(expected)\n\nExpected: 3\nReceived: 2\n\n\
         let out = filter_bun_test(BUN_TEST_FAILING);
         assert!(out.contains("(fail) fails"), "{out}");
         assert!(out.contains("Expected: 3"), "{out}");
+        assert!(out.contains("Received: 2"), "{out}");
+        assert!(out.contains("at <anonymous> (/p/a.test.ts:3:37)"), "{out}");
         assert!(out.contains(" 1 fail"), "{out}");
         assert!(!out.contains("(pass)"), "{out}");
         assert!(!out.contains("bun test v"), "{out}");
+        // Фрагменты исходного кода (`1 | ...`) и указатель `^` удаляются.
+        assert!(!out.contains("1 | import"), "{out}");
+        assert!(!out.contains("expect() calls"), "{out}");
         assert!(crate::guard::guard_exit(BUN_TEST_FAILING, 1, "bun", &out) == out);
     }
 
@@ -394,7 +435,7 @@ error: expect(received).toBe(expected)\n\nExpected: 3\nReceived: 2\n\n\
         let raw = "bun test v1.2.19 (aad3abea)\n\nok.test.ts:\n(pass) adds [0.08ms]\n\n 1 pass\n 0 fail\n 1 expect() calls\nRan 1 test across 1 file. [3.00ms]\n";
         assert_eq!(
             filter_bun_test(raw),
-            " 1 pass\n 0 fail\n 1 expect() calls\nRan 1 test across 1 file. [3.00ms]"
+            " 1 pass\n 0 fail\nRan 1 test across 1 file. [3.00ms]"
         );
     }
 

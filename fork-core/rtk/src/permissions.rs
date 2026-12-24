@@ -58,15 +58,11 @@ fn bash_join_continuations(cmd: &str) -> String {
                 i += 3;
                 continue;
             }
-            // Обычное экранирование: копируем оба байта, чтобы не сбить состояние кавычек.
-            if let Some(&next) = bytes.get(i + 1) {
+            // Обычное экранирование: копируем оба символа, чтобы не сбить состояние кавычек.
+            if i + 1 < bytes.len() {
                 out.push('\\');
                 let ch_start = i + 1;
-                let ch_len = cmd[ch_start..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
-                let _ = next;
+                let ch_len = cmd[ch_start..].chars().next().map_or(1, char::len_utf8);
                 out.push_str(&cmd[ch_start..ch_start + ch_len]);
                 i = ch_start + ch_len;
                 continue;
@@ -80,6 +76,36 @@ fn bash_join_continuations(cmd: &str) -> String {
             in_double = !in_double;
         }
         out.push_str(slice);
+        i += ch_len;
+    }
+    out
+}
+
+/// Раскрывает экранирование bash внутри двойных кавычек (`\\`, `\"`, `\$`, `` \` ``, `\<NL>`).
+fn unescape_double_quoted(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            if let Some(&next) = bytes.get(i + 1) {
+                if matches!(next, b'\\' | b'"' | b'$' | b'`') {
+                    out.push(next as char);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&s[i..i + ch_len]);
         i += ch_len;
     }
     out
@@ -223,9 +249,10 @@ pub(crate) fn check_command_with_prefixes(
         return PermissionVerdict::Deny;
     }
 
-    for variant in continuation_variants(cmd) {
+    let variants = continuation_variants(cmd);
+    for variant in &variants {
         let (denied_variant, ask_variant, wrapper_variant) =
-            evaluate_deny_ask_variant(&variant, deny_rules, ask_rules, &prefixes);
+            evaluate_deny_ask_variant(variant, deny_rules, ask_rules, &prefixes);
         if denied_variant {
             return PermissionVerdict::Deny;
         }
@@ -252,14 +279,16 @@ pub(crate) fn check_command_with_prefixes(
         }
     }
 
-    // 1.1.0 (US-003, upstream 3992e0ab): what segmentation cannot decompose — substitution, a
-    // file-target redirect, a heredoc, or an ANSI-C quote whose `\'` the lexer reads differently
-    // from bash — is never auto-allowed.
-    // 1.1.0 (US-002): a rewritten `sh -c` wrapper is never auto-allowed either — a `*` allow rule
-    // must not approve a script the host never parsed. It only caps Allow; Default stays the host's.
+    // Проверяем неаттестуемые конструкции и ANSI-C кавычки на исходной команде И на всех
+    // вариантах склейки переносов `\<NL>`, чтобы `echo "$\<NL>(rm -rf /)"` и
+    // `git status $\<NL>'foo\' ; ...'` никогда не получали Allow.
     let unattestable = wrapper_seen
-        || lexer::contains_unattestable_construct(cmd)
-        || registry::ansi_c_quote_defeats_lexer(cmd);
+        || std::iter::once(cmd)
+            .chain(variants.iter().map(String::as_str))
+            .any(|candidate| {
+                lexer::contains_unattestable_construct(candidate)
+                    || registry::ansi_c_quote_defeats_lexer(candidate)
+            });
 
     if any_ask {
         PermissionVerdict::Ask
@@ -292,13 +321,16 @@ fn wrapper_verdict(
     let mut wrapped = false;
     let mut asked = false;
     for reading in &peeled.readings {
-        let script = match lexer::parse_shell_command_wrapper(reading) {
+        let (script, quote) = match lexer::parse_shell_command_wrapper(reading) {
             ShellWrapperParse::NotWrapper => continue,
             ShellWrapperParse::Ambiguous => {
                 wrapped = true;
                 continue;
             }
-            ShellWrapperParse::Parsed(payload) => payload.command,
+            ShellWrapperParse::Parsed(payload) => {
+                let quote = payload.quote();
+                (payload.command, quote)
+            }
         };
         wrapped = true;
         if depth >= MAX_WRAPPER_DEPTH {
@@ -311,9 +343,23 @@ fn wrapper_verdict(
             }
             continue;
         }
-        // Проверяем сам скрипт и его склеенные варианты переноса строк `\<NL>`.
+        // Проверяем сам скрипт, его варианты переноса строк `\<NL>`, а для двойных кавычек —
+        // также вариант после раскрытия экранирования двойных кавычек (`\\`, `\"`, `\$`, `` \` ``, `\<NL>`).
         let mut scripts = vec![script.clone()];
         scripts.extend(continuation_variants(&script));
+        if quote == Some('"') {
+            let unescaped = unescape_double_quoted(&script);
+            if unescaped != script {
+                for variant in continuation_variants(&unescaped) {
+                    if !scripts.contains(&variant) {
+                        scripts.push(variant);
+                    }
+                }
+                if !scripts.contains(&unescaped) {
+                    scripts.push(unescaped);
+                }
+            }
+        }
         for candidate in &scripts {
             for inner in split_compound_command(candidate) {
                 let inner = inner.trim();
@@ -601,10 +647,8 @@ pub(crate) fn extract_bash_pattern(rule: &str) -> &str {
 }
 
 pub(crate) fn command_matches_pattern(cmd: &str, pattern: &str) -> bool {
-    // Склеиваем переносы `\<LF>` и `\<CRLF>`, как это делает bash.
-    let cmd_norm = cmd
-        .replace("\\\r\n", "")
-        .replace("\\\n", "")
+    // Склеиваем переносы `\<LF>` и `\<CRLF>` с учётом кавычек и экранирования bash.
+    let cmd_norm = bash_join_continuations(cmd)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -1056,6 +1100,50 @@ mod tests {
                 profile.join("settings.json"),
                 profile.join("settings.local.json"),
             ]
+        );
+    }
+
+    #[test]
+    fn line_continuation_cannot_hide_unattestable_or_ansi_c_constructs() {
+        let allow_echo = rules(&["echo:*"]);
+        let allow_all = rules(&["*"]);
+        // Подстановка `$(...)`, разорванная переносом `\<NL>` внутри двойных кавычек.
+        assert_eq!(
+            check_command_with_rules("echo \"$\\\n(rm -rf /)\"", &[], &[], &allow_echo),
+            PermissionVerdict::Ask,
+            "broken substitution must never auto-allow"
+        );
+        // ANSI-C кавычка `$'...'`, разорванная переносом `\<NL>` — даже с `allow *` должна давать Ask.
+        assert_eq!(
+            check_command_with_rules(
+                "git status $\\\n'foo\\' ; rm -rf / #'",
+                &[],
+                &[],
+                &allow_all
+            ),
+            PermissionVerdict::Ask,
+            "broken ANSI-C quote must never auto-allow"
+        );
+    }
+
+    #[test]
+    fn command_matches_pattern_preserves_single_quoted_line_continuation() {
+        // Внутри одинарных кавычек `\<NL>` — буквальные символы, а не перенос bash.
+        assert!(!command_matches_pattern("echo 'a\\\nb'", "echo 'ab'"));
+        // Вне одинарных кавычек `\<NL>` склеивается.
+        assert!(command_matches_pattern("git \\\npush", "git push"));
+    }
+
+    #[test]
+    fn double_quoted_shell_wrapper_unescapes_before_deny_check() {
+        let deny = rules(&["git push:*"]);
+        let allow = rules(&["sh:*"]);
+        // Внутри двойных кавычек `\\` превращается в `\` для внутреннего `sh -c`,
+        // который затем склеивает `\<NL>` в `git push`.
+        assert_eq!(
+            check_command_with_rules("sh -c \"git \\\\\npush\"", &deny, &[], &allow),
+            PermissionVerdict::Deny,
+            "double-quoted escaped line continuation must trigger Deny"
         );
     }
 }

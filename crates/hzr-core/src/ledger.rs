@@ -1021,6 +1021,149 @@ fn privacy_safe_agent(agent: Option<&str>) -> Option<String> {
     })
 }
 
+/// Проверяет, является ли токен shell-присваиванием переменной окружения (`KEY=VALUE`).
+fn is_env_assignment_word(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Разбивает строку команды на сегменты по незаквотированным операторам `;`, `|`, `&&`, `\n`.
+fn split_legacy_command_segments(command: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = command.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if byte == b'\\' && !in_single {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' && !in_double {
+            in_single = !in_single;
+            index += 1;
+            continue;
+        }
+        if byte == b'"' && !in_single {
+            in_double = !in_double;
+            index += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let sep_len = match byte {
+                b';' | b'\n' => 1,
+                b'|' => {
+                    if bytes.get(index + 1) == Some(&b'|') {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                b'&' if bytes.get(index + 1) == Some(&b'&') => 2,
+                _ => 0,
+            };
+            if sep_len > 0 {
+                segments.push(&command[start..index]);
+                index += sep_len;
+                start = index;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
+/// Извлекает первый исполняемый токен сегмента (пропуская префиксы `KEY=VAL`),
+/// возвращая сырой токен, разквотированное значение и хвост сегмента.
+fn first_executable_word_legacy(segment: &str) -> Option<(&str, String, &str)> {
+    let mut slice = segment;
+    loop {
+        slice = slice.trim_start();
+        if slice.is_empty() {
+            return None;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut unquoted = String::new();
+        let mut end = slice.len();
+        for (idx, ch) in slice.char_indices() {
+            if escaped {
+                unquoted.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && !in_single {
+                escaped = true;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                continue;
+            }
+            if !in_single && !in_double && ch.is_ascii_whitespace() {
+                end = idx;
+                break;
+            }
+            unquoted.push(ch);
+        }
+        let raw_word = &slice[..end];
+        let rest = &slice[end..];
+        if is_env_assignment_word(raw_word) {
+            slice = rest;
+            continue;
+        }
+        return Some((raw_word, unquoted, rest));
+    }
+}
+
+/// Проверяет, содержит ли первый исполняемый токен команды кавычки вокруг покрываемой команды
+/// (например `'cat' file`, `"rg" pattern`, `g'i't status`), не реагируя на аргументы в кавычках.
+/// Согласовано с `has_quoted_covered_command` в `fork-core/rtk`.
+fn has_quoted_covered_command_legacy(command: &str) -> bool {
+    for segment in split_legacy_command_segments(command) {
+        let Some((raw_word, unquoted, rest)) = first_executable_word_legacy(segment) else {
+            continue;
+        };
+        if !raw_word.contains(['\'', '"']) || unquoted.is_empty() {
+            continue;
+        }
+        let unquoted_lower = unquoted.to_ascii_lowercase();
+        let program = unquoted_lower.rsplit('/').next().unwrap_or(&unquoted_lower);
+        let unquoted_cmd = format!("{unquoted}{rest}");
+        if matches!(
+            program,
+            "cat" | "nl" | "sed" | "rg" | "grep" | "git" | "head" | "tail"
+        ) || first_class_replacement(&unquoted_cmd).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// One-time compatibility recovery for sensitive legacy rows before their payload is scrubbed.
 /// New producers must provide canonical typed attribution; this fallback is never used for a new
 /// operation and therefore cannot become a second policy authority.
@@ -1077,10 +1220,7 @@ fn infer_legacy_evasion(command: &str, route: OperationRoute) -> Option<EvasionA
         && [" cat", " nl", " head", " tail"]
             .iter()
             .any(|reader| lower.contains(reader));
-    let quoted_covered = (lower.contains('\'') || lower.contains('"'))
-        && [" cat ", " nl ", " sed ", " rg ", " grep "]
-            .iter()
-            .any(|reader| format!(" {lower} ").contains(reader));
+    let quoted_covered = has_quoted_covered_command_legacy(command);
     let class = if privileged_prefix {
         EvasionClass::E11PrivilegedPrefix
     } else if hatch_marker {
@@ -1428,31 +1568,38 @@ fn upsert_project_scope(
 }
 
 /// Идемпотентная миграция денормализованных `project_scope_hashes` в справочник `project_scopes`.
+/// Для каждого `project_hash` гарантированно выбирается самая длинная цепочка областей.
 fn normalize_project_scopes(connection: &Connection) -> Result<u64, LedgerError> {
     let transaction = connection
         .unchecked_transaction()
         .map_err(LedgerError::Database)?;
     transaction
         .execute(
-            "INSERT OR IGNORE INTO project_scopes (project_hash, scope_hashes_json)
+            "INSERT INTO project_scopes (project_hash, scope_hashes_json)
              SELECT project_hash, project_scope_hashes
                FROM commands
               WHERE scope_id IS NULL
                 AND project_hash IS NOT NULL AND project_hash != ''
                 AND project_scope_hashes IS NOT NULL AND project_scope_hashes != ''
-              GROUP BY project_hash",
+              ORDER BY length(project_scope_hashes) DESC
+             ON CONFLICT(project_hash) DO UPDATE
+             SET scope_hashes_json = excluded.scope_hashes_json
+             WHERE length(excluded.scope_hashes_json) > length(project_scopes.scope_hashes_json)",
             [],
         )
         .map_err(LedgerError::Database)?;
     transaction
         .execute(
-            "INSERT OR IGNORE INTO project_scopes (project_hash, scope_hashes_json)
+            "INSERT INTO project_scopes (project_hash, scope_hashes_json)
              SELECT project_hash, project_scope_hashes
                FROM policy_events
               WHERE scope_id IS NULL
                 AND project_hash IS NOT NULL AND project_hash != ''
                 AND project_scope_hashes IS NOT NULL AND project_scope_hashes != ''
-              GROUP BY project_hash",
+              ORDER BY length(project_scope_hashes) DESC
+             ON CONFLICT(project_hash) DO UPDATE
+             SET scope_hashes_json = excluded.scope_hashes_json
+             WHERE length(excluded.scope_hashes_json) > length(project_scopes.scope_hashes_json)",
             [],
         )
         .map_err(LedgerError::Database)?;
@@ -1749,10 +1896,12 @@ impl Ledger {
         create_private_file(path);
         let connection = Connection::open(path).map_err(LedgerError::Database)?;
         restrict_db_files(path);
+        // Устанавливаем `busy_timeout` первой инструкцией до переключения в WAL,
+        // чтобы параллельные открытия БД не падали с `SQLITE_BUSY` при смене режима журнала.
         connection
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA busy_timeout=5000;
+                "PRAGMA busy_timeout=5000;
+                 PRAGMA journal_mode=WAL;
                  PRAGMA wal_autocheckpoint=1000;
                  CREATE TABLE IF NOT EXISTS project_scopes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -8144,5 +8293,151 @@ mod tests {
             .expect("insert extra unmigrated row");
         let second_report = ledger.compact().expect("second compact");
         assert_eq!(second_report.migrated_rows, 1);
+    }
+
+    // При нормализации `project_scopes` для одного `project_hash` всегда побеждает
+    // самая длинная цепочка `project_scope_hashes`, а не произвольная строка `GROUP BY`.
+    #[test]
+    fn normalize_project_scopes_selects_longest_scope_chain_per_project() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("longest-scope.sqlite");
+        let ledger = Ledger::open(&path).expect("open ledger");
+        let project_hash = super::privacy_identity_hash("project", "/Users/dev/org/deep/service");
+        let short_chain = project_hash.clone();
+        let medium_chain = format!(
+            "{project_hash}|{}",
+            super::privacy_identity_hash("project", "/Users/dev/org/deep")
+        );
+        let full_chain = format!(
+            "{medium_chain}|{}|{}",
+            super::privacy_identity_hash("project", "/Users/dev/org"),
+            super::privacy_identity_hash("project", "/Users/dev")
+        );
+
+        // Вставляем сначала короткую, потом полную, потом среднюю цепочку.
+        for (idx, scopes) in [&short_chain, &full_chain, &medium_chain]
+            .iter()
+            .enumerate()
+        {
+            ledger
+                .connection
+                .execute(
+                    "INSERT INTO commands (
+                        timestamp, original_cmd, rtk_cmd, input_tokens, output_tokens,
+                        saved_tokens, savings_pct, exec_time_ms, project_path, agent,
+                        channel, measurement, route, accounting_stage, operation_family,
+                        command_hash, project_hash, project_scope_hashes, scope_id,
+                        producer_version, accounting_policy_version
+                     ) VALUES (
+                        datetime('now'), '[redacted:git]', 'hzr git', 100, 20, 80, 80.0, 2,
+                        '[redacted]', 'codex', 'hook_cli', 'estimated', 'optimized',
+                        'internal_transport', 'git', ?1, ?2, ?3, NULL,
+                        'hzr-core/0.13.0', ?4
+                     )",
+                    params![
+                        format!("cmd-scope-{idx}"),
+                        project_hash,
+                        scopes,
+                        CURRENT_ACCOUNTING_POLICY_VERSION,
+                    ],
+                )
+                .expect("insert command row");
+        }
+
+        // Проверяем также обновление существующей более короткой записи в `project_scopes`
+        // из таблицы `policy_events`.
+        let policy_project_hash =
+            super::privacy_identity_hash("project", "/Users/dev/org/policy-only");
+        let policy_short = policy_project_hash.clone();
+        let policy_long = format!(
+            "{policy_project_hash}|{}",
+            super::privacy_identity_hash("project", "/Users/dev/org")
+        );
+        ledger
+            .connection
+            .execute(
+                "INSERT INTO project_scopes (project_hash, scope_hashes_json) VALUES (?1, ?2)",
+                params![policy_project_hash, policy_short],
+            )
+            .expect("seed shorter scope");
+        ledger
+            .connection
+            .execute(
+                "INSERT INTO policy_events (
+                    timestamp, project_hash, project_scope_hashes, scope_id,
+                    evasion_class, wrapper_depth, path_form, stage_count,
+                    hatch_marker, avoidable, enforcement_tier, fidelity_validation,
+                    decision, producer_version, accounting_policy_version
+                 ) VALUES (
+                    datetime('now'), ?1, ?2, NULL, 'E1', 0, 'bare', 1,
+                    0, 1, 'T1', 'not_requested', 'deny', 'hzr-core/0.13.0', ?3
+                 )",
+                params![
+                    policy_project_hash,
+                    policy_long,
+                    CURRENT_ACCOUNTING_POLICY_VERSION
+                ],
+            )
+            .expect("insert policy event");
+
+        super::normalize_project_scopes(&ledger.connection).expect("normalize scopes");
+
+        let stored_cmd_scope: String = ledger
+            .connection
+            .query_row(
+                "SELECT scope_hashes_json FROM project_scopes WHERE project_hash = ?1",
+                params![project_hash],
+                |row| row.get(0),
+            )
+            .expect("stored command scope");
+        assert_eq!(stored_cmd_scope, full_chain);
+
+        let stored_policy_scope: String = ledger
+            .connection
+            .query_row(
+                "SELECT scope_hashes_json FROM project_scopes WHERE project_hash = ?1",
+                params![policy_project_hash],
+                |row| row.get(0),
+            )
+            .expect("stored policy scope");
+        assert_eq!(stored_policy_scope, policy_long);
+    }
+
+    // Эвристика E1 должна срабатывать только на кавычки в первом токене покрываемой команды,
+    // а не на обычные аргументы в кавычках (`rg -n "foo bar"`).
+    #[test]
+    fn infer_legacy_evasion_e1_matches_quoted_command_token_only() {
+        for quoted_cmd in [
+            "'cat' Cargo.toml",
+            "\"rg\" -n \"foo bar\" src/",
+            "g'i't status",
+            "c\"a\"t README.md",
+            "FOO=1 'grep' pattern file.txt",
+            "cd /tmp && \"git\" log",
+        ] {
+            let inferred = super::infer_legacy_evasion(quoted_cmd, OperationRoute::Bypassed)
+                .expect("expected evasion attribution");
+            assert_eq!(
+                inferred.class,
+                EvasionClass::E1QuotedCoveredCommand,
+                "command {quoted_cmd:?} must be classified as E1"
+            );
+        }
+
+        // Обычные команды с аргументами в кавычках не должны классифицироваться как E1.
+        for normal_cmd in [
+            "rg -n \"foo bar\" src/",
+            "grep 'hello world' Cargo.toml",
+            "cat \"file with spaces.txt\"",
+            "FOO='bar' cat README.md",
+            "'echo' \"hello world\"",
+        ] {
+            let inferred = super::infer_legacy_evasion(normal_cmd, OperationRoute::Bypassed);
+            assert_ne!(
+                inferred.map(|value| value.class),
+                Some(EvasionClass::E1QuotedCoveredCommand),
+                "command {normal_cmd:?} must NOT false-positive as E1"
+            );
+        }
     }
 }

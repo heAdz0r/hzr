@@ -1585,26 +1585,36 @@ export async function prepareManagedRuntime({
   };
 }
 
-async function run() {
-  const input = await new Promise((resolveInput, rejectInput) => {
+const MAX_STDIN_BYTES = 4 * 1024 * 1024;
+
+// Читает входной поток целиком с ограничением по точному размеру в байтах UTF-8.
+export function readBoundedStdin(stream = process.stdin, maxBytes = MAX_STDIN_BYTES) {
+  return new Promise((resolveInput, rejectInput) => {
     let buffer = "";
+    let totalBytes = 0;
     let settled = false;
-    // Снимаем обработчики stdin сразу после завершения чтения, чтобы не оставлять висячие ссылки.
+    // Снимаем обработчики потока сразу после завершения чтения, чтобы не оставлять висячие ссылки.
     const cleanup = () => {
-      process.stdin.off("data", onData);
-      process.stdin.off("end", onEnd);
-      process.stdin.off("error", onError);
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
     };
     const onData = (chunk) => {
       if (settled) return;
-      if (buffer.length + chunk.length > 4 * 1024 * 1024) {
+      const chunkBytes = Buffer.isBuffer(chunk)
+        ? chunk.length
+        : Buffer.byteLength(chunk, "utf8");
+      if (totalBytes + chunkBytes > maxBytes) {
         settled = true;
         cleanup();
         rejectInput(new Error("bridge request is too large"));
-        process.stdin.destroy();
+        if (typeof stream.destroy === "function") {
+          stream.destroy();
+        }
         return;
       }
-      buffer += chunk;
+      totalBytes += chunkBytes;
+      buffer += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
     };
     const onEnd = () => {
       if (settled) return;
@@ -1618,11 +1628,17 @@ async function run() {
       cleanup();
       rejectInput(error);
     };
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", onData);
-    process.stdin.on("end", onEnd);
-    process.stdin.on("error", onError);
+    if (typeof stream.setEncoding === "function") {
+      stream.setEncoding("utf8");
+    }
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
   });
+}
+
+async function run() {
+  const input = await readBoundedStdin(process.stdin, MAX_STDIN_BYTES);
   const line = input.split(/\r?\n/, 1)[0];
   const request = readRequest(line);
   activeRequestId = request.request_id;

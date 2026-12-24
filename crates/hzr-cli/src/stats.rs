@@ -91,6 +91,12 @@ pub struct PricingIdentity {
     pub pricing_basis: String,
     pub price_table_identity: String,
     pub retrieved_at: String,
+    /// Признак устаревшего справочного каталога цен.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// Возраст каталога в днях на момент расчёта оценки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_age_days: Option<u32>,
 }
 
 /// Why a headline of `0` is on screen.
@@ -600,6 +606,8 @@ fn build_economics(
                 pricing_basis: estimate.pricing_basis.clone(),
                 price_table_identity: estimate.price_table_identity.clone(),
                 retrieved_at: estimate.retrieved_at.clone(),
+                stale: estimate.stale,
+                catalog_age_days: estimate.catalog_age_days,
             });
         }
         Some(MoneyAmount {

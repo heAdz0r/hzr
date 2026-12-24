@@ -51,6 +51,10 @@ static EXCEPTION: LazyLock<Regex> = LazyLock::new(|| {
 static NEED_FORMATTING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"needs? formatting|would (be )?reformat").unwrap());
 
+/// Таймауты выполнения (`timeout` / `timed out`) — сигнал сбоя (например, в cargo nextest).
+static TIMED_OUT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:timed\s+out|timeout)\b").unwrap());
+
 /// True when `text` contains "failed" that is not part of a "0 failed" verdict.
 /// The optional leading count is captured so "0 failed" stays green while
 /// "10 failed" and "20 failed" read as failures.
@@ -77,6 +81,27 @@ pub fn never_worse<'a>(raw: &'a str, filtered: &'a str) -> &'a str {
         return raw;
     }
     never_worse_summary(raw, filtered)
+}
+
+/// Вариант [`never_worse`] с учётом кода возврата: при ненулевом коде и пустом сыром выводе
+/// сохраняет синтетическую диагностику `guard_exit` (`<tool>: failed (exit N)`), а не сворачивает её в 0 байт.
+pub fn never_worse_for_exit<'a>(raw: &'a str, filtered: &'a str, exit_code: i32) -> &'a str {
+    if exit_code != 0 && raw.trim().is_empty() {
+        return filtered;
+    }
+    never_worse(raw, filtered)
+}
+
+/// Вариант [`never_worse_rendered`] с учётом кода возврата для пустого вывода при ошибке.
+pub fn never_worse_rendered_for_exit<'a>(
+    raw: &'a str,
+    filtered: &'a str,
+    exit_code: i32,
+) -> &'a str {
+    if exit_code != 0 && raw.trim().is_empty() {
+        return filtered;
+    }
+    never_worse_rendered(raw, filtered)
 }
 
 /// Guard for outputs whose text IS the content: listings, file reads, diffs, commit logs.
@@ -197,8 +222,11 @@ fn git_porcelain_protocol(text: &str) -> bool {
 
 fn porcelain_line(line: &str) -> bool {
     let bytes = line.as_bytes();
+    // В `git status --porcelain` столбцы XY не могут оба быть пробелами —
+    // иначе любая строка с отступом (например `    Finished ...`) ложно принимается за porcelain.
     bytes.len() >= 4
         && bytes[2] == b' '
+        && !(bytes[0] == b' ' && bytes[1] == b' ')
         && matches!(
             bytes[0],
             b' ' | b'?' | b'!' | b'A' | b'C' | b'D' | b'M' | b'R' | b'T' | b'U'
@@ -308,6 +336,7 @@ fn looks_failed(text: &str) -> bool {
         || BARE_ERROR.is_match(&text)
         || EXCEPTION.is_match(&text)
         || NEED_FORMATTING.is_match(&text)
+        || TIMED_OUT.is_match(&text)
         || has_failed_word(&text)
 }
 
@@ -508,5 +537,45 @@ mod tests {
             failure_fallback("tool", 2, "   \n \n"),
             "tool: failed (exit 2)"
         );
+    }
+
+    #[test]
+    fn indented_cargo_output_is_not_mistaken_for_git_porcelain() {
+        let raw = "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s\n";
+        assert_eq!(
+            never_worse(raw, "cargo clippy: No issues found"),
+            "cargo clippy: No issues found"
+        );
+    }
+
+    #[test]
+    fn timeout_summary_is_recognized_as_failure_by_guard_exit() {
+        for summary in [
+            "cargo nextest: 0 passed, 1 timed out (5.00s)",
+            "TIMEOUT [ 5.00s] crate::slow_test",
+            "command timeout after 10s",
+        ] {
+            assert_eq!(
+                guard_exit("raw", 100, "cargo nextest", summary),
+                summary,
+                "timeout summary must not be overwritten by fallback: {summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_worse_for_exit_preserves_empty_output_failure_summary() {
+        let guarded = guard_exit("", 1, "bun", "ok");
+        assert_eq!(guarded, "bun: failed (exit 1)");
+        assert_eq!(
+            never_worse_for_exit("", &guarded, 1),
+            "bun: failed (exit 1)"
+        );
+        assert_eq!(
+            never_worse_rendered_for_exit("   \n", &guarded, 2),
+            "bun: failed (exit 1)"
+        );
+        // При успешном коде возврата пустой вывод остаётся пустым.
+        assert_eq!(never_worse_for_exit("", "ok", 0), "");
     }
 }

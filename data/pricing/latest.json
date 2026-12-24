@@ -1,0 +1,2785 @@
+{
+  "schema_version": 1,
+  "identity": "hzr-public-api-pricing-2026-12-24-v1",
+  "retrieved_at": "2026-12-24",
+  "max_age_days": 90,
+  "entries": [
+    {
+      "version": "openai-gpt-5.6-sol-standard-short-lte-272k-2026-12-01",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 30000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_microunits_per_million": 6250000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 6250000,
+        "cache_write_12h_microunits_per_million": 12500000
+      },
+      "note": "OpenAI API Standard short-context post-promotional list rate effective 2026-12-01 (input $5, cached input $0.50, output $30, 30m cache write $6.25 at 1.25x input, 12h cache write $12.50 at 2.5x input). ChatGPT and Codex subscriptions are excluded."
+    },
+    {
+      "version": "openai-gpt-5.6-sol-standard-long-gt-272k-2026-12-01",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 45000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_microunits_per_million": 12500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 12500000,
+        "cache_write_12h_microunits_per_million": 25000000
+      },
+      "note": "OpenAI API Standard long-context post-promotional rate above 272K actual input tokens effective 2026-12-01 (2x input/cache, 1.5x output for the full request: input $10, cached $1, output $45, 30m cache write $12.50, 12h cache write $25). Explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-5.6-sol-standard-short-lte-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-11-30",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 5000000
+      },
+      "note": "OpenAI API Standard short-context promotional rate through 2026-11-30 (extended). Generic cache write is the documented 30m prompt-cache TTL at 1.25x input. ChatGPT and Codex subscriptions are excluded; this entry fails closed after expiry."
+    },
+    {
+      "version": "openai-gpt-5.6-terra-standard-short-lte-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-terra",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 2500000
+      },
+      "note": "OpenAI API standard short-context list rate. Generic cache write is the documented 30m prompt-cache TTL at 1.25x input."
+    },
+    {
+      "version": "openai-gpt-5.6-luna-standard-short-lte-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-luna",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 200000,
+        "output_microunits_per_million": 1200000,
+        "cache_read_microunits_per_million": 20000,
+        "cache_write_microunits_per_million": 250000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 250000
+      },
+      "note": "OpenAI API standard short-context list rate. Generic cache write is the documented 30m prompt-cache TTL at 1.25x input."
+    },
+    {
+      "version": "openai-gpt-5.6-sol-standard-long-gt-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-11-30",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 30000000,
+        "cache_read_microunits_per_million": 800000,
+        "cache_write_microunits_per_million": 10000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 10000000
+      },
+      "note": "OpenAI API Standard long-context promotional rate for priced requests above 272K actual input tokens through 2026-11-30 (extended). Generic cache write is the documented 30m prompt-cache TTL at 1.25x input; this entry fails closed without explicit request-input evidence."
+    },
+    {
+      "version": "openai-gpt-5.6-terra-standard-long-gt-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-terra",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 18000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 5000000
+      },
+      "note": "OpenAI API Standard long-context rate for priced requests above 272K actual input tokens. Generic cache write is the documented 30m prompt-cache TTL at 1.25x input; explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-5.6-luna-standard-long-gt-272k-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.6-luna",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 400000,
+        "output_microunits_per_million": 1800000,
+        "cache_read_microunits_per_million": 40000,
+        "cache_write_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 500000
+      },
+      "note": "OpenAI API Standard long-context rate for priced requests above 272K actual input tokens. Generic cache write is the documented 30m prompt-cache TTL at 1.25x input; explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-5.3-codex-standard-2026-08-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.3-codex",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.3-codex",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1750000,
+        "output_microunits_per_million": 14000000,
+        "cache_read_microunits_per_million": 175000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Codex model list rate; ChatGPT subscription pricing is excluded."
+    },
+    {
+      "version": "openai-gpt-6-astra-standard-short-lte-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-astra",
+      "aliases": [
+        "gpt-6"
+      ],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 50000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_microunits_per_million": 12500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 12500000
+      },
+      "note": "OpenAI API Standard short-context list rate observed 2026-09-05 (input $10, cached input $1, output $50). Cache write is 1.25x the uncached input rate. Batch/Flex (50%) and Fast mode (2x) are separate methods and not inferred."
+    },
+    {
+      "version": "openai-gpt-6-astra-standard-long-gt-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-astra",
+      "aliases": [
+        "gpt-6"
+      ],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 20000000,
+        "output_microunits_per_million": 75000000,
+        "cache_read_microunits_per_million": 2000000,
+        "cache_write_microunits_per_million": 25000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 25000000
+      },
+      "note": "OpenAI API Standard long-context rate for priced requests above 272K actual input tokens: 2x input and cache rates, 1.5x output for the full request. Explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-6-sol-standard-short-lte-272k-2026-09-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-sol",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 2500000
+      },
+      "note": "OpenAI API Standard short-context list rate observed 2026-09-26, re-verified 2026-11-05 (input $2, cached input $0.20, cache write $2.50, output $10). Batch/Flex (50%) and Fast mode (2x) are separate methods and not inferred."
+    },
+    {
+      "version": "openai-gpt-6-sol-standard-long-gt-272k-2026-09-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-sol",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 5000000
+      },
+      "note": "OpenAI API Standard long-context rate above 272K actual input tokens observed 2026-09-26, re-verified 2026-11-05 (input $4, cached input $0.40, cache write $5, output $15; 2x input and cache, 1.5x output for the full request); explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-6-luna-standard-short-lte-272k-2026-09-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 100000,
+        "output_microunits_per_million": 500000,
+        "cache_read_microunits_per_million": 10000,
+        "cache_write_microunits_per_million": 125000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 125000
+      },
+      "note": "OpenAI API Standard short-context list rate observed 2026-09-26, re-verified 2026-11-05 (input $0.10, cached input $0.01, cache write $0.125, output $0.50). Batch/Flex (50%) and Fast mode (2x) are separate methods and not inferred."
+    },
+    {
+      "version": "openai-gpt-6-luna-standard-long-gt-272k-2026-09-26",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6-luna",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 200000,
+        "output_microunits_per_million": 750000,
+        "cache_read_microunits_per_million": 20000,
+        "cache_write_microunits_per_million": 250000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 250000
+      },
+      "note": "OpenAI API Standard long-context rate above 272K actual input tokens observed 2026-09-26, re-verified 2026-11-05 (input $0.20, cached input $0.02, cache write $0.25, output $0.75); explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-5.5-standard-short-lte-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.5",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 30000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Standard short-context list rate re-checked 2026-09-26 (input $5, cached $0.50, output $30). The official page lists no cache-write price, so none is priced.",
+      "retrieved_at": "2026-12-24"
+    },
+    {
+      "version": "openai-gpt-5.5-standard-long-gt-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.5",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.5",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 45000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Standard long-context rate above 272K actual input tokens (input $10, cached $1, output $45); explicit request-input evidence is required. The official page lists no cache-write price, so none is priced.",
+      "retrieved_at": "2026-12-24"
+    },
+    {
+      "version": "openai-gpt-5.4-standard-short-lte-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.4",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2500000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 250000,
+        "cache_write_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Standard short-context list rate re-checked 2026-09-26 (input $2.50, cached $0.25, output $15). The official page lists no cache-write price, so none is priced.",
+      "retrieved_at": "2026-12-24"
+    },
+    {
+      "version": "openai-gpt-5.4-standard-long-gt-272k-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.4",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 22500000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Standard long-context rate above 272K actual input tokens (input $5, cached $0.50, output $22.50); explicit request-input evidence is required. The official page lists no cache-write price, so none is priced.",
+      "retrieved_at": "2026-12-24"
+    },
+    {
+      "version": "openai-gpt-5.4-mini-standard-2026-09-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-5.4-mini",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 4500000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "OpenAI API Standard list rate re-checked 2026-09-26 (input $0.75, cached $0.075, output $4.50); the model has no long-context tier. The official page lists no cache-write price, so none is priced.",
+      "retrieved_at": "2026-12-24"
+    },
+    {
+      "version": "anthropic-claude-sonnet-5-standard-2026-08-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 2500000,
+        "cache_write_1h_microunits_per_million": 4000000
+      },
+      "note": "First-party Claude API standard pricing; Claude subscriptions and partner clouds are excluded. Re-read 2026-09-26 and re-verified 2026-11-05: the $2/$10 launch price is now the standard price and the scheduled 2026-09-01 increase to $3/$15 did not occur."
+    },
+    {
+      "version": "anthropic-claude-sonnet-4.6-standard-2026-08-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6",
+      "aliases": [
+        "claude-sonnet-4.6"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 3000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 300000,
+        "cache_write_5m_microunits_per_million": 3750000,
+        "cache_write_1h_microunits_per_million": 6000000
+      },
+      "note": "First-party Claude API standard pricing."
+    },
+    {
+      "version": "anthropic-claude-opus-5-standard-2026-08-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-5",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 25000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": 6250000,
+        "cache_write_1h_microunits_per_million": 10000000
+      },
+      "note": "First-party Claude API standard pricing; fast mode is a separate method and not inferred."
+    },
+    {
+      "version": "anthropic-claude-haiku-4.5-standard-2026-08-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-haiku-4-5",
+      "aliases": [
+        "claude-haiku-4.5",
+        "claude-haiku-4-5-20251001"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1000000,
+        "output_microunits_per_million": 5000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": 1250000,
+        "cache_write_1h_microunits_per_million": 2000000
+      },
+      "note": "First-party Claude API standard pricing. claude-haiku-4-5-20251001 is the documented Claude API ID behind the claude-haiku-4-5 alias."
+    },
+    {
+      "version": "anthropic-claude-fable-5-standard-2026-09-10",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-fable-5",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-10",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 50000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_5m_microunits_per_million": 12500000,
+        "cache_write_1h_microunits_per_million": 20000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-10. Fable 5 cache reads cost $1 per million tokens; it is not an alias of Fable 5.1 ($0.25). Subscription billing is not inferred. Catalog retrieved_at remains the oldest retained observation date."
+    },
+    {
+      "version": "anthropic-claude-fable-5.1-standard-2026-09-05",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-fable-5-1",
+      "aliases": [
+        "claude-fable-5.1"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 50000000,
+        "cache_read_microunits_per_million": 250000,
+        "cache_write_5m_microunits_per_million": 12500000,
+        "cache_write_1h_microunits_per_million": 20000000
+      },
+      "note": "First-party Claude API standard pricing, first observed 2026-09-05 on claude.com/pricing and re-read 2026-09-26 on the Claude API pricing page: input $10, output $50, cache read $0.25 (0.025x input), 5m cache write $12.50, 1h cache write $20. Fast mode, batch discounts and data-residency multipliers are not inferred."
+    },
+    {
+      "version": "anthropic-claude-opus-5.5-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "aliases": [
+        "claude-opus-5.5"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-22",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 5000000,
+        "cache_write_1h_microunits_per_million": 8000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 (Opus 5.5 released 2026-09-22): input $4, output $20, cache read $0.20 (0.05x input), 5m cache write $5, 1h cache write $8. It is not an alias of Opus 5 ($5/$25). Fast mode ($8/$40) is a separate method and not inferred. Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-mythos-5.1-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-mythos-5-1",
+      "aliases": [
+        "claude-mythos-5.1"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 50000000,
+        "cache_read_microunits_per_million": 250000,
+        "cache_write_5m_microunits_per_million": 12500000,
+        "cache_write_1h_microunits_per_million": 20000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 for the limited-availability (Project Glasswing) model: input $10, output $50, cache read $0.25 (0.025x input), 5m cache write $12.50, 1h cache write $20. Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-mythos-5-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-mythos-5",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 50000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_5m_microunits_per_million": 12500000,
+        "cache_write_1h_microunits_per_million": 20000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 for the limited-availability (Project Glasswing) model: input $10, output $50, cache read $1, 5m cache write $12.50, 1h cache write $20. It is not an alias of Mythos 5.1. Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-opus-4.8-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "aliases": [
+        "claude-opus-4.8"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 25000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": 6250000,
+        "cache_write_1h_microunits_per_million": 10000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 (legacy, still available). Fast mode ($10/$50) is a separate method and not inferred. Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-opus-4.7-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-4-7",
+      "aliases": [
+        "claude-opus-4.7"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 25000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": 6250000,
+        "cache_write_1h_microunits_per_million": 10000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 (legacy, still available). Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-opus-4.6-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-4-6",
+      "aliases": [
+        "claude-opus-4.6"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 25000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": 6250000,
+        "cache_write_1h_microunits_per_million": 10000000
+      },
+      "note": "First-party Claude API standard pricing observed 2026-09-26, re-verified 2026-11-05 (legacy, still available). Batch, fast mode, data residency and subscription billing are not inferred."
+    },
+    {
+      "version": "anthropic-claude-opus-4.5-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-4-5",
+      "aliases": [
+        "claude-opus-4.5",
+        "claude-opus-4-5-20251101"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 5000000,
+        "output_microunits_per_million": 25000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": 6250000,
+        "cache_write_1h_microunits_per_million": 10000000
+      },
+      "note": "First-party Claude API standard pricing (deprecated 2026-11-23, scheduled retirement 2027-01-22; API ID claude-opus-4-5-20251101). Migrate to claude-opus-5-5 or claude-opus-5-6.",
+      "valid_until": "2027-01-22"
+    },
+    {
+      "version": "anthropic-claude-sonnet-4.5-standard-2026-09-26",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "aliases": [
+        "claude-sonnet-4.5",
+        "claude-sonnet-4-5-20250929"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 3000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 300000,
+        "cache_write_5m_microunits_per_million": 3750000,
+        "cache_write_1h_microunits_per_million": 6000000
+      },
+      "note": "First-party Claude API standard pricing (deprecated 2026-09-30, retired 2026-11-30; API ID claude-sonnet-4-5-20250929). Fails closed after retirement; migrate to claude-sonnet-5-5 or claude-sonnet-5-6.",
+      "valid_until": "2026-11-30"
+    },
+    {
+      "version": "google-gemini-3.7-flash-standard-paid-2026-08-26",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "standard_paid_through_2026-12-31",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-12-31",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard promotional rate through 2026-12-31; cache storage duration fees are excluded. Deprecated 2026-10-08: requests are routed to gemini-3.8-flash and billed at its identical rate; no shutdown date."
+    },
+    {
+      "version": "google-gemini-3.7-flash-batch-paid-2026-08-26",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "batch_paid_through_2026-12-31",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-12-31",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 375000,
+        "output_microunits_per_million": 1875000,
+        "cache_read_microunits_per_million": 37500,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid Batch promotional rate through 2026-12-31. Deprecated 2026-10-08: requests are routed to gemini-3.8-flash and billed at its identical rate; no shutdown date."
+    },
+    {
+      "version": "google-gemini-3.8-flash-standard-paid-2026-09-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "standard_paid_through_2026-12-31",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-12-31",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard promotional rate through 2026-12-31 (doubles from 2027-01-01); cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-3.8-flash-batch-paid-2026-09-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "batch_paid_through_2026-12-31",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-12-31",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 375000,
+        "output_microunits_per_million": 1875000,
+        "cache_read_microunits_per_million": 37500,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch promotional rate through 2026-12-31 (doubles from 2027-01-01); cache storage duration fees are excluded."
+    },
+    {
+      "version": "deepseek-flash-peak-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "aliases": [
+        "DeepSeek-V4.1-Flash",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+        "DeepSeek-V4.1-Flash-1214",
+        "deepseek-v4.1-flash"
+      ],
+      "method": "peak",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 300000,
+        "output_microunits_per_million": 1200000,
+        "cache_read_microunits_per_million": 6000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Official table re-verified 2026-12-24: peak cache hit $0.006, cache miss $0.30, output $1.20 per 1M tokens. deepseek-flash is served by DeepSeek-V4.1-Flash-1214 (aliases DeepSeek-V4.1-Flash, deepseek-v4.1-flash, and legacy V4-Flash names)."
+    },
+    {
+      "version": "deepseek-flash-off-peak-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "aliases": [
+        "DeepSeek-V4.1-Flash",
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp",
+        "DeepSeek-V4.1-Flash-1214",
+        "deepseek-v4.1-flash"
+      ],
+      "method": "off_peak",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 150000,
+        "output_microunits_per_million": 600000,
+        "cache_read_microunits_per_million": 3000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Official table re-verified 2026-12-24: off-peak (50% discount) cache hit $0.003, cache miss $0.15, output $0.60; eligibility must be proven by the adapter. deepseek-flash is served by DeepSeek-V4.1-Flash-1214."
+    },
+    {
+      "version": "deepseek-v4-pro-peak-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "aliases": [
+        "DeepSeek-V4-Pro-0813"
+      ],
+      "method": "peak",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1320000,
+        "output_microunits_per_million": 3960000,
+        "cache_read_microunits_per_million": 44000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Official table observed 2026-08-26: peak cache hit $0.044, cache miss $1.32, output $3.96 per 1M tokens."
+    },
+    {
+      "version": "deepseek-v4-pro-off-peak-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "aliases": [
+        "DeepSeek-V4-Pro-0813"
+      ],
+      "method": "off_peak",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 660000,
+        "output_microunits_per_million": 1980000,
+        "cache_read_microunits_per_million": 22000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Official table observed 2026-08-26: off-peak cache hit $0.022, cache miss $0.66, output $1.98; eligibility must be proven by the adapter."
+    },
+    {
+      "version": "mistral-small-4-standard-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "mistral",
+      "model": "mistral-small-4",
+      "aliases": [
+        "mistral-small-2603"
+      ],
+      "method": "standard_usd_non_regional",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.mistral.ai/inference/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 150000,
+        "output_microunits_per_million": 600000,
+        "cache_read_microunits_per_million": 15000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Mistral API standard USD rate re-verified 2026-12-24 ($0.15 input, $0.60 output, 10% prompt cache read at $0.015). Regional EU/US residency uplifts, batch (50%), and priority tiers are not inferred."
+    },
+    {
+      "version": "mistral-codestral-standard-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "mistral",
+      "model": "codestral",
+      "aliases": [
+        "codestral-2508"
+      ],
+      "method": "standard_usd_non_regional",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.mistral.ai/inference/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 300000,
+        "output_microunits_per_million": 900000,
+        "cache_read_microunits_per_million": 30000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Mistral Codestral standard USD rate re-verified 2026-12-24 ($0.30 input, $0.90 output, 10% prompt cache read at $0.03 where supported). Regional EU/US residency uplifts, batch, and priority tiers are not inferred."
+    },
+    {
+      "version": "xai-grok-4.7-standard-short-lt-200k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.7",
+      "aliases": [
+        "grok-4.7-latest"
+      ],
+      "method": "standard_short_context_lt_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 6000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate below 200K actual priced-request input tokens observed 2026-09-26, re-verified 2026-11-05 (input $2, cached $0.50, output $6). Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-4.7-standard-long-gte-200k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.7",
+      "aliases": [
+        "grok-4.7-latest"
+      ],
+      "method": "standard_long_context_gte_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate at or above 200K actual priced-request input tokens observed 2026-09-26, re-verified 2026-11-05 (input $4, cached $1, output $12). Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-build-0.1-standard-short-lt-200k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-build-0.1",
+      "aliases": [
+        "grok-code-fast-1",
+        "grok-code-fast",
+        "grok-code-fast-1-0825"
+      ],
+      "method": "standard_short_context_lt_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1000000,
+        "output_microunits_per_million": 2000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate below 200K actual priced-request input tokens observed 2026-09-26, re-verified 2026-11-05 (input $1, cached $0.20, output $2); aliases are the ones documented on the model page. Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-build-0.1-standard-long-gte-200k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-build-0.1",
+      "aliases": [
+        "grok-code-fast-1",
+        "grok-code-fast",
+        "grok-code-fast-1-0825"
+      ],
+      "method": "standard_long_context_gte_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 4000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate at or above 200K actual priced-request input tokens observed 2026-09-26, re-verified 2026-11-05 (input $2, cached $0.40, output $4). Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-4.6-standard-short-lt-200k-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.6",
+      "aliases": [
+        "grok-4.6-latest"
+      ],
+      "method": "standard_short_context_lt_200k",
+      "currency": "USD",
+      "effective_at": "2026-08-21",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 6000000,
+        "cache_read_microunits_per_million": 500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate below 200K actual priced-request input tokens. Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-4.6-standard-long-gte-200k-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.6",
+      "aliases": [
+        "grok-4.6-latest"
+      ],
+      "method": "standard_long_context_gte_200k",
+      "currency": "USD",
+      "effective_at": "2026-08-21",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 1000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate at or above 200K actual priced-request input tokens. Request input must be supplied explicitly; model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-4.5-standard-short-lt-200k-2026-09-05",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.5",
+      "aliases": [
+        "grok-4.5-latest"
+      ],
+      "method": "standard_short_context_lt_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 6000000,
+        "cache_read_microunits_per_million": 300000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate observed 2026-09-05; request input must be supplied explicitly. Model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "xai-grok-4.5-standard-long-gte-200k-2026-09-05",
+      "harness": "openai_compatible",
+      "provider": "xai",
+      "model": "grok-4.5",
+      "aliases": [
+        "grok-4.5-latest"
+      ],
+      "method": "standard_long_context_gte_200k",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 200000,
+      "source_url": "https://docs.x.ai/developers/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 600000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "xAI standard rate observed 2026-09-05; request input must be supplied explicitly. Model capacity, search, tools, batch and priority charges are excluded."
+    },
+    {
+      "version": "alibaba-qwen3.5-plus-global-0-128k-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.5-plus",
+      "aliases": [
+        "qwen3.5-plus-2026-02-15"
+      ],
+      "method": "global_standard_0_128k",
+      "currency": "CNY",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 128001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-5-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 800000,
+        "output_microunits_per_million": 4800000,
+        "cache_read_microunits_per_million": 80000,
+        "cache_write_microunits_per_million": 1000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio global deployment, 0-128K input band, CNY. Other regions and context bands require an explicit method or user override."
+    },
+    {
+      "version": "alibaba-qwen3.5-plus-global-gt-128k-lte-256k-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.5-plus",
+      "aliases": [
+        "qwen3.5-plus-2026-02-15"
+      ],
+      "method": "global_standard_gt_128k_lte_256k",
+      "currency": "CNY",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 128001,
+      "max_context_tokens_exclusive": 256001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-5-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio global deployment, above 128K through 256K actual priced-request input band, CNY; explicit request-input evidence is required."
+    },
+    {
+      "version": "alibaba-qwen3.5-plus-global-gt-256k-lte-1m-2026-08-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.5-plus",
+      "aliases": [
+        "qwen3.5-plus-2026-02-15"
+      ],
+      "method": "global_standard_gt_256k_lte_1m",
+      "currency": "CNY",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 256001,
+      "max_context_tokens_exclusive": 1000001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-5-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 24000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio global deployment, above 256K through 1M actual priced-request input band, CNY; explicit request-input evidence is required."
+    },
+    {
+      "version": "alibaba-qwen3.7-plus-global-0-256k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-plus",
+      "aliases": [
+        "qwen3.7-plus-2026-05-26"
+      ],
+      "method": "global_standard_0_256k",
+      "currency": "CNY",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 256001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-7-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 8000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio Global deployment scope (Germany/Frankfurt and US/Virginia), CNY list price excluding limited-time promotions, 0-256K input band observed 2026-09-26, re-verified 2026-11-05: input 2, output 8, explicit cache read 0.2, explicit cache creation 2.5. Implicit cache hits (0.4) are not modeled."
+    },
+    {
+      "version": "alibaba-qwen3.7-plus-global-gt-256k-lte-1m-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-plus",
+      "aliases": [
+        "qwen3.7-plus-2026-05-26"
+      ],
+      "method": "global_standard_gt_256k_lte_1m",
+      "currency": "CNY",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 256001,
+      "max_context_tokens_exclusive": 1000001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-7-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 6000000,
+        "output_microunits_per_million": 24000000,
+        "cache_read_microunits_per_million": 600000,
+        "cache_write_microunits_per_million": 7500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio Global deployment scope (Germany/Frankfurt and US/Virginia), CNY list price excluding limited-time promotions, above 256K through 1M actual priced-request input band observed 2026-09-26, re-verified 2026-11-05: input 6, output 24, explicit cache read 0.6, explicit cache creation 7.5. Implicit cache hits (1.2) are not modeled; explicit request-input evidence is required."
+    },
+    {
+      "version": "alibaba-qwen3.6-plus-global-0-256k-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.6-plus",
+      "aliases": [
+        "qwen3.6-plus-2026-04-02"
+      ],
+      "method": "global_standard_0_256k",
+      "currency": "CNY",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 256001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-6-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 12000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio Global deployment scope (Germany/Frankfurt and US/Virginia), CNY list price excluding limited-time promotions, 0-256K input band observed 2026-09-26, re-verified 2026-11-05: input 2, output 12, explicit cache read 0.2, explicit cache creation 2.5."
+    },
+    {
+      "version": "alibaba-qwen3.6-plus-global-gt-256k-lte-1m-2026-09-26",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.6-plus",
+      "aliases": [
+        "qwen3.6-plus-2026-04-02"
+      ],
+      "method": "global_standard_gt_256k_lte_1m",
+      "currency": "CNY",
+      "effective_at": "2026-09-26",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 256001,
+      "max_context_tokens_exclusive": 1000001,
+      "source_url": "https://help.aliyun.com/en/model-studio/qwen3-6-plus",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 48000000,
+        "cache_read_microunits_per_million": 800000,
+        "cache_write_microunits_per_million": 10000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Model Studio Global deployment scope (Germany/Frankfurt and US/Virginia), CNY list price excluding limited-time promotions, above 256K through 1M actual priced-request input band observed 2026-09-26, re-verified 2026-11-05: input 8, output 48, explicit cache read 0.8, explicit cache creation 10; explicit request-input evidence is required."
+    },
+    {
+      "version": "anthropic-claude-sonnet-5.5-standard-2026-11-05",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "aliases": [
+        "claude-sonnet-5.5"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": 2500000,
+        "cache_write_1h_microunits_per_million": 4000000
+      },
+      "note": "First-party Claude API standard pricing; cache hits are 0.05x input ($0.10). Claude subscriptions and partner clouds are excluded."
+    },
+    {
+      "version": "anthropic-claude-haiku-5.5-standard-prompt-lte-100k-2026-11-05",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "aliases": [
+        "claude-haiku-5.5"
+      ],
+      "method": "standard_prompt_lte_100k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 100001,
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 100000,
+        "output_microunits_per_million": 500000,
+        "cache_read_microunits_per_million": 10000,
+        "cache_write_5m_microunits_per_million": 125000,
+        "cache_write_1h_microunits_per_million": 200000
+      },
+      "note": "First-party Claude API standard pricing for prompts up to 100,000 tokens. Request input must be supplied explicitly; subscriptions and partner clouds are excluded."
+    },
+    {
+      "version": "anthropic-claude-haiku-5.5-standard-prompt-gt-100k-2026-11-05",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "aliases": [
+        "claude-haiku-5.5"
+      ],
+      "method": "standard_prompt_gt_100k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 100001,
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 500000,
+        "output_microunits_per_million": 2500000,
+        "cache_read_microunits_per_million": 50000,
+        "cache_write_5m_microunits_per_million": 625000,
+        "cache_write_1h_microunits_per_million": 1000000
+      },
+      "note": "First-party Claude API standard pricing for prompts over 100,000 tokens. Request input must be supplied explicitly; subscriptions and partner clouds are excluded."
+    },
+    {
+      "version": "openai-gpt-6.1-sol-standard-short-lte-272k-2026-11-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 2500000
+      },
+      "note": "OpenAI API Standard short-context rate (<=272K input). Generic cache write is the documented 30m prompt-cache rate at 1.25x input. ChatGPT and Codex subscriptions are excluded."
+    },
+    {
+      "version": "openai-gpt-6.1-sol-standard-long-gt-272k-2026-11-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 5000000
+      },
+      "note": "OpenAI API Standard long-context rate for priced requests above 272K input tokens, from the documented multipliers (2x input and cache, 1.5x output for the full request); fails closed without explicit request-input evidence."
+    },
+    {
+      "version": "openai-gpt-6.1-terra-standard-short-lte-272k-2026-11-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1000000,
+        "output_microunits_per_million": 5000000,
+        "cache_read_microunits_per_million": 50000,
+        "cache_write_microunits_per_million": 1250000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 1250000
+      },
+      "note": "OpenAI API Standard short-context rate (<=272K input). Generic cache write is the documented 30m prompt-cache rate at 1.25x input. ChatGPT and Codex subscriptions are excluded."
+    },
+    {
+      "version": "openai-gpt-6.1-terra-standard-long-gt-272k-2026-11-05",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.1-terra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 7500000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 2500000
+      },
+      "note": "OpenAI API Standard long-context rate for priced requests above 272K input tokens, from the documented multipliers (2x input and cache, 1.5x output for the full request); fails closed without explicit request-input evidence."
+    },
+    {
+      "version": "mistral-large-4-standard-2026-11-05",
+      "harness": "openai_compatible",
+      "provider": "mistral",
+      "model": "mistral-large-4",
+      "aliases": [],
+      "method": "standard_usd_non_regional",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.mistral.ai/inference/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 700000,
+        "output_microunits_per_million": 2100000,
+        "cache_read_microunits_per_million": 70000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Mistral API standard USD rate (replaces Mistral Large 3 and Medium 3.5, deprecated 2026-10-31); batch, priority, EUR and regional variants are not inferred."
+    },
+    {
+      "version": "google-gemini-4-argon-standard-paid-promo-2026-11-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-argon",
+      "aliases": [],
+      "method": "standard_paid_through_2026-11-30",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-11-30",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard promotional rate through 2026-11-30 (doubles from 2026-12-01); cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-4-argon-batch-paid-promo-2026-11-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-argon",
+      "aliases": [],
+      "method": "batch_paid_through_2026-11-30",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "valid_until": "2026-11-30",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1000000,
+        "output_microunits_per_million": 5000000,
+        "cache_read_microunits_per_million": 50000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch promotional rate through 2026-11-30 (doubles from 2026-12-01); cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-4-argon-standard-paid-2026-12-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-argon",
+      "aliases": [],
+      "method": "standard_paid_from_2026-12-01",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid rate from 2026-12-01 through retirement on 2026-12-15. Residual requests auto-route to gemini-4-carbon (use method standard_paid or batch_paid).",
+      "valid_until": "2026-12-15"
+    },
+    {
+      "version": "google-gemini-4-argon-batch-paid-2026-12-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-argon",
+      "aliases": [],
+      "method": "batch_paid_from_2026-12-01",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid rate from 2026-12-01 through retirement on 2026-12-15. Residual requests auto-route to gemini-4-carbon (use method standard_paid or batch_paid).",
+      "valid_until": "2026-12-15"
+    },
+    {
+      "version": "openai-gpt-6.3-astra-standard-short-lte-272k-2026-12-11",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-11",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 40000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 10000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 10000000,
+        "cache_write_12h_microunits_per_million": 20000000
+      },
+      "note": "OpenAI API Standard short-context list rate (<=272K actual input tokens) verified 2026-12-24. 30m cache write is 1.25x input; 12h cache write is 2.5x input. Batch/Flex and regional uplifts are not inferred."
+    },
+    {
+      "version": "openai-gpt-6.3-astra-standard-long-gt-272k-2026-12-11",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-11",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 16000000,
+        "output_microunits_per_million": 60000000,
+        "cache_read_microunits_per_million": 800000,
+        "cache_write_microunits_per_million": 20000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 20000000,
+        "cache_write_12h_microunits_per_million": 40000000
+      },
+      "note": "OpenAI API Standard long-context rate (>272K actual input tokens: 2x input/cache, 1.5x output for the full request) verified 2026-12-24. 30m cache write is 1.25x long input; 12h cache write is 2.5x long input. Explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-6.2-astra-standard-short-lte-272k-2026-11-17",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-17",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 40000000,
+        "cache_read_microunits_per_million": 400000,
+        "cache_write_microunits_per_million": 10000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 10000000,
+        "cache_write_12h_microunits_per_million": 20000000
+      },
+      "note": "OpenAI API Standard short-context list rate (<=272K actual input tokens) verified 2026-12-24. 30m cache write is 1.25x input; 12h cache write is 2.5x input. Batch/Flex and regional uplifts are not inferred."
+    },
+    {
+      "version": "openai-gpt-6.2-astra-standard-long-gt-272k-2026-11-17",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-17",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 16000000,
+        "output_microunits_per_million": 60000000,
+        "cache_read_microunits_per_million": 800000,
+        "cache_write_microunits_per_million": 20000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 20000000,
+        "cache_write_12h_microunits_per_million": 40000000
+      },
+      "note": "OpenAI API Standard long-context rate (>272K actual input tokens: 2x input/cache, 1.5x output for the full request) verified 2026-12-24. 30m cache write is 1.25x long input; 12h cache write is 2.5x long input. Explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-6.2-sol-standard-short-lte-272k-2026-11-17",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-17",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_microunits_per_million": 2500000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 2500000,
+        "cache_write_12h_microunits_per_million": 5000000
+      },
+      "note": "OpenAI API Standard short-context list rate (<=272K actual input tokens) verified 2026-12-24. 30m cache write is 1.25x input; 12h cache write is 2.5x input. Batch/Flex and regional uplifts are not inferred."
+    },
+    {
+      "version": "openai-gpt-6.2-sol-standard-long-gt-272k-2026-11-17",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-11-17",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_microunits_per_million": 5000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 5000000,
+        "cache_write_12h_microunits_per_million": 10000000
+      },
+      "note": "OpenAI API Standard long-context rate (>272K actual input tokens: 2x input/cache, 1.5x output for the full request) verified 2026-12-24. 30m cache write is 1.25x long input; 12h cache write is 2.5x long input. Explicit request-input evidence is required."
+    },
+    {
+      "version": "openai-gpt-6.2-cyber-standard-short-lte-272k-2026-12-21",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-cyber",
+      "aliases": [],
+      "method": "standard_short_context_lte_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-21",
+      "retrieved_at": "2026-12-24",
+      "max_context_tokens_exclusive": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-cyber",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 40000000,
+        "output_microunits_per_million": 200000000,
+        "cache_read_microunits_per_million": 2000000,
+        "cache_write_microunits_per_million": 50000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 50000000,
+        "cache_write_12h_microunits_per_million": 100000000
+      },
+      "note": "OpenAI API Standard short-context list rate (<=272K actual input tokens) verified 2026-12-24. 30m cache write is 1.25x input; 12h cache write is 2.5x input. Batch/Flex and regional uplifts are not inferred. Restricted-access Daybreak Red program model."
+    },
+    {
+      "version": "openai-gpt-6.2-cyber-standard-long-gt-272k-2026-12-21",
+      "harness": "codex",
+      "provider": "openai",
+      "model": "gpt-6.2-cyber",
+      "aliases": [],
+      "method": "standard_long_context_gt_272k",
+      "currency": "USD",
+      "effective_at": "2026-12-21",
+      "retrieved_at": "2026-12-24",
+      "min_context_tokens": 272001,
+      "source_url": "https://developers.openai.com/api/docs/models/gpt-6.2-cyber",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 80000000,
+        "output_microunits_per_million": 300000000,
+        "cache_read_microunits_per_million": 4000000,
+        "cache_write_microunits_per_million": 100000000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null,
+        "cache_write_30m_microunits_per_million": 100000000,
+        "cache_write_12h_microunits_per_million": 200000000
+      },
+      "note": "OpenAI API Standard long-context rate (>272K actual input tokens: 2x input/cache, 1.5x output for the full request) verified 2026-12-24. 30m cache write is 1.25x long input; 12h cache write is 2.5x long input. Explicit request-input evidence is required. Restricted-access Daybreak Red program model."
+    },
+    {
+      "version": "anthropic-claude-opus-5.6-standard-2026-12-21",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "aliases": [
+        "claude-opus-5.6"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-12-21",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 5000000,
+        "cache_write_1h_microunits_per_million": 8000000
+      },
+      "note": "First-party Claude API standard pricing verified 2026-12-24 ($4/$20, cache read $0.20 at 0.05x input, 5m cache write $5, 1h cache write $8). Fast mode ($8/$40), data residency (1.1x), and subscriptions are not inferred."
+    },
+    {
+      "version": "anthropic-claude-sonnet-5.6-standard-2026-12-21",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "aliases": [
+        "claude-sonnet-5.6"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-12-21",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": 2500000,
+        "cache_write_1h_microunits_per_million": 4000000
+      },
+      "note": "First-party Claude API standard pricing verified 2026-12-24 ($2/$10, cache read $0.10 at 0.05x input, 5m cache write $2.50, 1h cache write $4). Data residency (1.1x) and subscriptions are not inferred."
+    },
+    {
+      "version": "anthropic-claude-fable-5.2-standard-2026-11-09",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "aliases": [
+        "claude-fable-5.2"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-09",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 40000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 10000000,
+        "cache_write_1h_microunits_per_million": 16000000
+      },
+      "note": "First-party Claude API standard pricing verified 2026-12-24 ($8/$40, cache read $0.20 at 0.025x input, 5m cache write $10, 1h cache write $16). Fast mode ($16/$80), data residency (1.1x), and subscriptions are not inferred."
+    },
+    {
+      "version": "anthropic-claude-mythos-5.2-standard-2026-11-09",
+      "harness": "claude_code",
+      "provider": "anthropic",
+      "model": "claude-mythos-5-2",
+      "aliases": [
+        "claude-mythos-5.2"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-09",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 8000000,
+        "output_microunits_per_million": 40000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 10000000,
+        "cache_write_1h_microunits_per_million": 16000000
+      },
+      "note": "First-party Claude API standard pricing verified 2026-12-24 for restricted-access verification program model ($8/$40, cache read $0.20 at 0.025x input, 5m cache write $10, 1h cache write $16). Data residency and subscriptions are not inferred."
+    },
+    {
+      "version": "google-gemini-4-carbon-standard-paid-2026-11-10",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-carbon",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-10",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard rate verified 2026-12-24 ($4/$20, cache read $0.20; thinking tokens billed as output). Cache storage duration fees are excluded.",
+      "valid_until": "2026-12-14"
+    },
+    {
+      "version": "google-gemini-4-carbon-standard-paid-2026-12-15",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-carbon",
+      "aliases": [
+        "gemini-4-argon"
+      ],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-12-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 4000000,
+        "output_microunits_per_million": 20000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard rate verified 2026-12-24 ($4/$20, cache read $0.20; thinking tokens billed as output). Includes gemini-4-argon alias effective 2026-12-15 after Argon retirement auto-routing."
+    },
+    {
+      "version": "google-gemini-4-carbon-batch-paid-2026-11-10",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-carbon",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-10",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch rate (50% of standard) verified 2026-12-24 ($2/$10, cache read $0.10).",
+      "valid_until": "2026-12-14"
+    },
+    {
+      "version": "google-gemini-4-carbon-batch-paid-2026-12-15",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-carbon",
+      "aliases": [
+        "gemini-4-argon"
+      ],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-12-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 100000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch rate (50% of standard) verified 2026-12-24 ($2/$10, cache read $0.10). Includes gemini-4-argon alias effective 2026-12-15 after Argon retirement auto-routing."
+    },
+    {
+      "version": "google-gemini-4-neon-standard-paid-2026-11-18",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-neon",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-18",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 3000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 150000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard rate verified 2026-12-24 ($3/$15, cache read $0.15; thinking tokens billed as output). Cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-4-neon-batch-paid-2026-11-18",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-neon",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-18",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1500000,
+        "output_microunits_per_million": 7500000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch rate (50% of standard) verified 2026-12-24 ($1.50/$7.50, cache read $0.075)."
+    },
+    {
+      "version": "google-gemini-4-hydrogen-standard-paid-2026-11-12",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-hydrogen",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-12",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1500000,
+        "output_microunits_per_million": 7500000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard rate verified 2026-12-24 ($1.50/$7.50, cache read $0.075; thinking tokens billed as output). Cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-4-hydrogen-batch-paid-2026-11-12",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-4-hydrogen",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-12",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 37500,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch rate (50% of standard) verified 2026-12-24 ($0.75/$3.75, cache read $0.0375)."
+    },
+    {
+      "version": "google-gemini-3.5-flash-lite-standard-paid-2026-11-10",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.5-flash-lite",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-10",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 300000,
+        "output_microunits_per_million": 2500000,
+        "cache_read_microunits_per_million": 30000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard rate verified 2026-12-24 ($0.30/$2.50, cache read $0.03). Cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-3.5-flash-lite-batch-paid-2026-11-10",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.5-flash-lite",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-11-10",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 150000,
+        "output_microunits_per_million": 1250000,
+        "cache_read_microunits_per_million": 15000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch rate (50% of standard) verified 2026-12-24 ($0.15/$1.25, cache read $0.015)."
+    },
+    {
+      "version": "google-gemini-3.8-flash-standard-paid-promo-2026-09-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard promotional rate through 2026-12-31 ($0.75/$3.75, cache read $0.075); automatically transitions to $1.50/$7.50 on 2027-01-01.",
+      "valid_until": "2026-12-31"
+    },
+    {
+      "version": "google-gemini-3.8-flash-standard-paid-2027-01-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2027-01-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1500000,
+        "output_microunits_per_million": 7500000,
+        "cache_read_microunits_per_million": 150000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard post-promotional rate effective 2027-01-01 ($1.50/$7.50, cache read $0.15); cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-3.8-flash-batch-paid-promo-2026-09-05",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-09-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 375000,
+        "output_microunits_per_million": 1875000,
+        "cache_read_microunits_per_million": 37500,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch promotional rate through 2026-12-31 ($0.375/$1.875, cache read $0.0375); automatically transitions to $0.75/$3.75 on 2027-01-01.",
+      "valid_until": "2026-12-31"
+    },
+    {
+      "version": "google-gemini-3.8-flash-batch-paid-2027-01-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.8-flash",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2027-01-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://aistudio.google.com/docs/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch post-promotional rate effective 2027-01-01 ($0.75/$3.75, cache read $0.075); cache storage duration fees are excluded."
+    },
+    {
+      "version": "google-gemini-3.7-flash-standard-paid-promo-2026-08-26",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard promotional rate through 2026-12-31 ($0.75/$3.75, cache read $0.075; routed to gemini-3.8-flash). Transitions to $1.50/$7.50 on 2027-01-01.",
+      "valid_until": "2026-12-31"
+    },
+    {
+      "version": "google-gemini-3.7-flash-standard-paid-2027-01-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "standard_paid",
+      "currency": "USD",
+      "effective_at": "2027-01-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1500000,
+        "output_microunits_per_million": 7500000,
+        "cache_read_microunits_per_million": 150000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid standard post-promotional rate effective 2027-01-01 ($1.50/$7.50, cache read $0.15; routed to gemini-3.8-flash at identical rate)."
+    },
+    {
+      "version": "google-gemini-3.7-flash-batch-paid-promo-2026-08-26",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2026-08-26",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 375000,
+        "output_microunits_per_million": 1875000,
+        "cache_read_microunits_per_million": 37500,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch promotional rate through 2026-12-31 ($0.375/$1.875, cache read $0.0375; routed to gemini-3.8-flash). Transitions to $0.75/$3.75 on 2027-01-01.",
+      "valid_until": "2026-12-31"
+    },
+    {
+      "version": "google-gemini-3.7-flash-batch-paid-2027-01-01",
+      "harness": "gemini_cli",
+      "provider": "google",
+      "model": "gemini-3.7-flash",
+      "aliases": [],
+      "method": "batch_paid",
+      "currency": "USD",
+      "effective_at": "2027-01-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://ai.google.dev/gemini-api/docs/deprecations",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 750000,
+        "output_microunits_per_million": 3750000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Gemini Developer API paid batch post-promotional rate effective 2027-01-01 ($0.75/$3.75, cache read $0.075; routed to gemini-3.8-flash at identical rate)."
+    },
+    {
+      "version": "alibaba-qwen4-max-china-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen4-max",
+      "aliases": [],
+      "method": "global_standard",
+      "currency": "CNY",
+      "effective_at": "2026-11-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://help.aliyun.com/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 10000000,
+        "output_microunits_per_million": 30000000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio CNY flat list rate up to 1M tokens (China Beijing / Global CNY deployment) verified 2026-12-24: input 10 CNY, output 30 CNY. Batch (50%) and unpublished cache-write multipliers are not inferred."
+    },
+    {
+      "version": "alibaba-qwen4-max-intl-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen4-max",
+      "aliases": [],
+      "method": "international_standard",
+      "currency": "USD",
+      "effective_at": "2026-11-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1500000,
+        "output_microunits_per_million": 4500000,
+        "cache_read_microunits_per_million": 75000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio International (Singapore) USD flat list rate up to 1M tokens verified 2026-12-24: input $1.50, output $4.50, cache read $0.075. Batch discounts are not inferred."
+    },
+    {
+      "version": "alibaba-qwen3.8-flash-china-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.8-flash",
+      "aliases": [],
+      "method": "global_standard",
+      "currency": "CNY",
+      "effective_at": "2026-11-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://help.aliyun.com/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 800000,
+        "output_microunits_per_million": 2700000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio CNY flat list rate up to 1M tokens verified 2026-12-24: input 0.80 CNY, output 2.70 CNY. Batch discounts are not inferred."
+    },
+    {
+      "version": "alibaba-qwen3.8-flash-intl-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.8-flash",
+      "aliases": [],
+      "method": "international_standard",
+      "currency": "USD",
+      "effective_at": "2026-11-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 150000,
+        "output_microunits_per_million": 470000,
+        "cache_read_microunits_per_million": 16000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio International (Singapore) USD flat list rate up to 1M tokens verified 2026-12-24: input $0.15, output $0.47, cache read $0.016. Batch discounts are not inferred."
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-global-0-32k-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "global_standard_0_32k",
+      "currency": "CNY",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://help.aliyun.com/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 200000,
+        "output_microunits_per_million": 800000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio CNY tiered rate (0-32K actual input tokens) verified 2026-12-24: input 0.20 CNY, output 0.80 CNY. Explicit request-input evidence is required.",
+      "max_context_tokens_exclusive": 32001
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-global-gt-32k-lte-256k-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "global_standard_gt_32k_lte_256k",
+      "currency": "CNY",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://help.aliyun.com/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 600000,
+        "output_microunits_per_million": 2400000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio CNY tiered rate (>32K through 256K actual input tokens) verified 2026-12-24: input 0.60 CNY, output 2.40 CNY. Explicit request-input evidence is required.",
+      "min_context_tokens": 32001,
+      "max_context_tokens_exclusive": 256001
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-global-gt-256k-lte-1m-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "global_standard_gt_256k_lte_1m",
+      "currency": "CNY",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://help.aliyun.com/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1200000,
+        "output_microunits_per_million": 4800000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio CNY tiered rate (>256K through 1M actual input tokens) verified 2026-12-24: input 1.20 CNY, output 4.80 CNY. Explicit request-input evidence is required.",
+      "min_context_tokens": 256001,
+      "max_context_tokens_exclusive": 1000001
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-intl-0-32k-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "international_standard_0_32k",
+      "currency": "USD",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 30000,
+        "output_microunits_per_million": 130000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio International USD tiered rate (0-32K actual input tokens) verified 2026-12-24: input $0.03, output $0.13. Explicit request-input evidence is required.",
+      "max_context_tokens_exclusive": 32001
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-intl-gt-32k-lte-256k-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "international_standard_gt_32k_lte_256k",
+      "currency": "USD",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 100000,
+        "output_microunits_per_million": 400000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio International USD tiered rate (>32K through 256K actual input tokens) verified 2026-12-24: input $0.10, output $0.40. Explicit request-input evidence is required.",
+      "min_context_tokens": 32001,
+      "max_context_tokens_exclusive": 256001
+    },
+    {
+      "version": "alibaba-qwen3.7-flash-intl-gt-256k-lte-1m-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "alibaba_model_studio",
+      "model": "qwen3.7-flash",
+      "aliases": [
+        "qwen3.7-flash-2026-07-15"
+      ],
+      "method": "international_standard_gt_256k_lte_1m",
+      "currency": "USD",
+      "effective_at": "2026-07-15",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/models",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 200000,
+        "output_microunits_per_million": 800000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Alibaba Cloud Model Studio International USD tiered rate (>256K through 1M actual input tokens) verified 2026-12-24: input $0.20, output $0.80. Explicit request-input evidence is required.",
+      "min_context_tokens": 256001,
+      "max_context_tokens_exclusive": 1000001
+    },
+    {
+      "version": "mistral-magistral-small-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "mistral",
+      "model": "magistral-small",
+      "aliases": [
+        "magistral-small-latest"
+      ],
+      "method": "standard_usd_non_regional",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.mistral.ai/inference/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 500000,
+        "output_microunits_per_million": 1500000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Mistral API Magistral Small standard USD rate verified 2026-12-24 ($0.50 input, $1.50 output). Prompt cache rate is omitted because no official rate is published for this model."
+    },
+    {
+      "version": "mistral-magistral-medium-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "mistral",
+      "model": "magistral-medium",
+      "aliases": [
+        "magistral-medium-latest"
+      ],
+      "method": "standard_usd_non_regional",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.mistral.ai/inference/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 5000000,
+        "cache_read_microunits_per_million": null,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Mistral API Magistral Medium standard USD rate verified 2026-12-24 ($2.00 input, $5.00 output). Prompt cache rate is omitted because no official rate is published for this model."
+    },
+    {
+      "version": "zai-glm-5.4-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "z_ai",
+      "model": "glm-5.4",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.z.ai/guides/overview/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1400000,
+        "output_microunits_per_million": 4400000,
+        "cache_read_microunits_per_million": 260000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Z.ai API standard USD pay-as-you-go rate verified 2026-12-24 ($1.40 input, $4.40 output, $0.26 cached input). Flat-rate coding subscriptions are excluded."
+    },
+    {
+      "version": "zai-glm-5.3-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "z_ai",
+      "model": "glm-5.3",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.z.ai/guides/overview/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 1400000,
+        "output_microunits_per_million": 4400000,
+        "cache_read_microunits_per_million": 260000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Z.ai API standard USD pay-as-you-go rate verified 2026-12-24 ($1.40 input, $4.40 output, $0.26 cached input). Flat-rate coding subscriptions are excluded."
+    },
+    {
+      "version": "zai-glm-5.3-flash-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "z_ai",
+      "model": "glm-5.3-flash",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://docs.z.ai/guides/overview/pricing",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 150000,
+        "output_microunits_per_million": 500000,
+        "cache_read_microunits_per_million": 30000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Z.ai API standard USD pay-as-you-go rate verified 2026-12-24 ($0.15 input, $0.50 output, $0.03 cached input)."
+    },
+    {
+      "version": "moonshot-kimi-k3-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "moonshot",
+      "model": "kimi-k3",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-11-05",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.moonshot.ai/docs/pricing/chat",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 3000000,
+        "output_microunits_per_million": 15000000,
+        "cache_read_microunits_per_million": 300000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "Moonshot AI Kimi API standard USD rate verified 2026-12-24 ($3.00 input, $15.00 output, $0.30 cache read). Batch (60%) and tool fees are excluded."
+    },
+    {
+      "version": "moonshot-kimi-k3.1-pro-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "moonshot",
+      "model": "kimi-k3.1-pro",
+      "aliases": [],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.moonshot.ai/docs/pricing/chat",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 2000000,
+        "output_microunits_per_million": 10000000,
+        "cache_read_microunits_per_million": 200000,
+        "cache_write_5m_microunits_per_million": 2000000,
+        "cache_write_1h_microunits_per_million": 4000000
+      },
+      "note": "Moonshot AI Kimi API standard USD rate verified 2026-12-24 ($2.00 input, $10.00 output, $0.20 cache read, 5m cache write $2.00, 1h cache write $4.00). Highspeed and batch tiers are excluded."
+    },
+    {
+      "version": "minimax-m4-standard-2026-12-24",
+      "harness": "openai_compatible",
+      "provider": "minimax",
+      "model": "minimax-m4",
+      "aliases": [
+        "MiniMax-M4"
+      ],
+      "method": "standard",
+      "currency": "USD",
+      "effective_at": "2026-12-01",
+      "retrieved_at": "2026-12-24",
+      "source_url": "https://platform.minimax.io/docs/guides/pricing-paygo",
+      "unit": "per_1m_tokens",
+      "rates": {
+        "input_microunits_per_million": 800000,
+        "output_microunits_per_million": 3100000,
+        "cache_read_microunits_per_million": 50000,
+        "cache_write_5m_microunits_per_million": null,
+        "cache_write_1h_microunits_per_million": null
+      },
+      "note": "MiniMax API global standard USD pay-as-you-go rate verified 2026-12-24 ($0.80 input, $3.10 output, $0.05 cache read). Highspeed and regional partner tiers are excluded."
+    }
+  ]
+}

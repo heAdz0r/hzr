@@ -1,7 +1,7 @@
 [filters.jj]
 description = "Compact Jujutsu (jj log) output — strip blank lines and hints, excluding diff-bearing flags"
 match_command = "^jj\\s+log\\b"
-exclude_command = "(?:^|\\s)(?:-p|--patch|--stat|--git|--summary)(?:\\s|$|=)"
+exclude_command = "(?:^|\\s)(?:-p|--patch|-s|--stat|--git|--summary|--color-words)(?:\\s|$|=)"
 strip_ansi = true
 strip_lines_matching = [
   "^\\s*$",

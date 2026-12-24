@@ -355,7 +355,11 @@ fn rg_without_path_and_null_stdin_keeps_file_names() {
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir"); // 0.11.2
-    std::fs::write(dir.path().join("main.rs"), "fn main() {\n    println!(\"a\");\n}\n").expect("write"); // 0.11.2
+    std::fs::write(
+        dir.path().join("main.rs"),
+        "fn main() {\n    println!(\"a\");\n}\n",
+    )
+    .expect("write"); // 0.11.2
     std::fs::write(dir.path().join("lib.rs"), "println!(\"b\");\n").expect("write"); // 0.11.2
     let out = rtk() // 0.11.2
         .args(["rg", "-n", "println"])

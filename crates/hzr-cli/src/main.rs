@@ -545,13 +545,50 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             } else {
                 None
             };
-            // 0.13.0: `--fix` также нормализует и сжимает `hzr.sqlite` (миграция `project_scopes`
-            // + WAL checkpoint + VACUUM), освобождая накопленный на диске объём.
+            // 0.13.1: при работающем демоне `hzrd` компактируем `hzr.sqlite` через
+            // авторизованный endpoint `/v1/ledger/compact` (сериализованный через `LedgerWriter`),
+            // а напрямую запускаем `Ledger::compact()` только когда демон остановлен.
             if fix && !dry_run {
-                let ledger_path = config.data_dir.join("ledger/hzr.sqlite");
-                if ledger_path.is_file() {
-                    if let Ok(ledger) = hzr_core::Ledger::open(&ledger_path) {
-                        let _ = ledger.compact();
+                let daemon_client = DaemonClient::from_config(&config).ok();
+                let daemon_running = match daemon_client.as_ref() {
+                    Some(client) => client.health().await.is_ok(),
+                    None => false,
+                };
+                if daemon_running {
+                    if let Some(client) = daemon_client {
+                        match client.ledger_compact().await {
+                            Ok(report)
+                                if report.compacted
+                                    && !cli.json
+                                    && (report.reclaimed_bytes > 0 || report.migrated_rows > 0) =>
+                            {
+                                eprintln!(
+                                    "ledger compacted via hzrd: reclaimed {} bytes ({} -> {}, {} migrated rows)",
+                                    report.reclaimed_bytes,
+                                    report.before_bytes,
+                                    report.after_bytes,
+                                    report.migrated_rows
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) if !cli.json => {
+                                eprintln!("warning: daemon ledger compaction failed: {error}");
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                } else {
+                    let ledger_path = config.data_dir.join("ledger/hzr.sqlite");
+                    if ledger_path.is_file() {
+                        match hzr_core::Ledger::open(&ledger_path)
+                            .and_then(|ledger| ledger.compact())
+                        {
+                            Ok(_) => {}
+                            Err(error) if !cli.json => {
+                                eprintln!("warning: ledger compaction failed: {error}");
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
             }
@@ -1565,7 +1602,7 @@ async fn run_install(options: InstallOptions, config_path: &Path, json: bool) ->
             let contract = contract_asset_path(&source_dir);
             for root in roots {
                 let preview =
-                    apply_agent_instruction_state(&config, &root, &contract, false, true, true)?;
+                    apply_agent_instruction_state(&config, &root, &contract, true, true, true)?;
                 // 0.10.1: only targets the install will write are validated and captured; an
                 // untouched obsolete target (a symlinked repository CLAUDE.md) is not ours.
                 for report in preview.reports.into_iter().filter(|report| report.changed) {
@@ -1589,6 +1626,12 @@ async fn run_install(options: InstallOptions, config_path: &Path, json: bool) ->
             transaction.capture(&path)?;
         }
         if let Some(path) = service::owned_definition_path()? {
+            adoption::validate_lifecycle_target(&path)?;
+            transaction.capture(&path)?;
+        }
+        // На macOS дополнительно фиксируем `service/hzrd` до изменения сервиса,
+        // чтобы откат при ошибке `launchctl` восстанавливал оба файла согласованно.
+        if let Some(path) = service::owned_runtime_binary_path()? {
             adoption::validate_lifecycle_target(&path)?;
             transaction.capture(&path)?;
         }
@@ -1684,7 +1727,7 @@ async fn run_install(options: InstallOptions, config_path: &Path, json: bool) ->
                 &config,
                 &root,
                 &contract,
-                false,
+                true,
                 options.dry_run,
                 options.force,
             )?;
@@ -1752,18 +1795,36 @@ async fn run_install(options: InstallOptions, config_path: &Path, json: bool) ->
     }
 
     let foreign_report = foreign::scan(&ConfigPaths::discover().data_dir).ok();
-    let service_report = if options.start_service && !options.dry_run {
-        service::ensure_running_if_installed()?
+    let (service_definition_path, service_runtime_binary_path) =
+        if options.start_service && !options.dry_run {
+            (
+                service::owned_definition_path()?,
+                service::owned_runtime_binary_path()?,
+            )
+        } else {
+            (None, None)
+        };
+    let service_result = if options.start_service && !options.dry_run {
+        service::ensure_running_if_installed()
     } else {
-        None
+        Ok(None)
     };
-    if let (Some(transaction), Some(report)) =
-        (adoption_transaction.as_mut(), service_report.as_ref())
-    {
-        if report.changed {
-            transaction.mark_written(&report.definition)?;
+    if let Some(transaction) = adoption_transaction.as_mut() {
+        // Фиксируем фактические изменения plist и `service/hzrd` ДО распространения ошибки,
+        // чтобы откат `InitTransaction` не оставлял полуобновлённое состояние сервиса.
+        if let Some(path) = service_definition_path.as_deref() {
+            let _ = transaction.mark_written_if_changed(path);
+        }
+        if let Some(path) = service_runtime_binary_path.as_deref() {
+            let _ = transaction.mark_written_if_changed(path);
+        }
+        if let Ok(Some(report)) = service_result.as_ref() {
+            if report.changed {
+                let _ = transaction.mark_written_if_changed(&report.definition);
+            }
         }
     }
+    let service_report = service_result?;
     if let Some(journal) = journal.as_mut() {
         journal.stage(&journal_path, "service")?;
         inject_install_failure("service")?;
@@ -2661,7 +2722,11 @@ fn parse_instruction_scope(value: &str) -> Result<InstructionScope> {
 #[derive(Debug)]
 enum InitPathState {
     Missing,
-    File(Vec<u8>),
+    File {
+        content: Vec<u8>,
+        #[cfg(unix)]
+        mode: u32,
+    },
     Directory,
     Symlink(PathBuf),
 }
@@ -2742,10 +2807,19 @@ impl InitTransaction {
                 std::fs::read_link(path)
                     .with_context(|| format!("read init symlink {}", path.display()))?,
             ),
-            Ok(metadata) if metadata.is_file() => InitPathState::File(
-                std::fs::read(path)
-                    .with_context(|| format!("snapshot init file {}", path.display()))?,
-            ),
+            Ok(metadata) if metadata.is_file() => {
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.permissions().mode() & 0o777
+                };
+                InitPathState::File {
+                    content: std::fs::read(path)
+                        .with_context(|| format!("snapshot init file {}", path.display()))?,
+                    #[cfg(unix)]
+                    mode,
+                }
+            }
             Ok(metadata) if metadata.is_dir() => InitPathState::Directory,
             Ok(_) => bail!(
                 "init target is not a regular file, directory, or symlink: {}",
@@ -2782,6 +2856,32 @@ impl InitTransaction {
             .find(|snapshot| snapshot.path == path)
             .with_context(|| format!("init transaction did not snapshot {}", path.display()))?;
         snapshot.written_fingerprint = Some(fingerprint);
+        Ok(())
+    }
+
+    /// Помечает ранее снятый путь как записанный, если его состояние на диске отличается от снимка.
+    fn mark_written_if_changed(&mut self, path: &Path) -> Result<()> {
+        let Some(snapshot) = self
+            .snapshots
+            .iter_mut()
+            .rev()
+            .find(|snapshot| snapshot.path == path)
+        else {
+            return Ok(());
+        };
+        let changed = match &snapshot.state {
+            InitPathState::Missing => std::fs::symlink_metadata(path).is_ok(),
+            InitPathState::File { content, .. } => {
+                std::fs::read(path).ok().as_deref() != Some(content.as_slice())
+            }
+            InitPathState::Directory => !path.is_dir(),
+            InitPathState::Symlink(target) => {
+                std::fs::read_link(path).ok().as_deref() != Some(target.as_path())
+            }
+        };
+        if changed {
+            snapshot.written_fingerprint = Some(fingerprint_init_path(path)?);
+        }
         Ok(())
     }
 
@@ -2843,13 +2943,29 @@ fn restore_init_path(snapshot: &InitPathSnapshot) -> Result<()> {
             }
             Ok(())
         }
-        InitPathState::File(content) => {
+        InitPathState::File {
+            content,
+            #[cfg(unix)]
+            mode,
+        } => {
             remove_init_path(&snapshot.path)?;
             if let Some(parent) = snapshot.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&snapshot.path, content)
-                .with_context(|| format!("restore init file {}", snapshot.path.display()))
+                .with_context(|| format!("restore init file {}", snapshot.path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&snapshot.path, std::fs::Permissions::from_mode(*mode))
+                    .with_context(|| {
+                        format!(
+                            "restore permissions on init file {}",
+                            snapshot.path.display()
+                        )
+                    })?;
+            }
+            Ok(())
         }
         InitPathState::Symlink(target) => {
             remove_init_path(&snapshot.path)?;
@@ -4187,6 +4303,13 @@ async fn execute_memory(config: &Config, command: MemoryCommand, json: bool) -> 
         } => {
             let workspace = canonical_directory(workspace.as_deref())?;
             let workspace_text = path_text(&workspace, "memory workspace")?;
+            // При `--expand <ID>` не обрезаем выдачу дефолтным бюджетом 4000 токенов,
+            // чтобы целевой идентификатор не пропадал из-за усечения.
+            let effective_max_tokens = if expand.is_some() {
+                Some(max_tokens.unwrap_or(hzr_protocol::HARD_MAX_MEMORY_RECALL_MAX_TOKENS))
+            } else {
+                max_tokens
+            };
             let response = client
                 .memory_recall(&MemoryRecallApiRequest {
                     workspace: workspace_text.clone(),
@@ -4195,23 +4318,54 @@ async fn execute_memory(config: &Config, command: MemoryCommand, json: bool) -> 
                     limit: if expand.is_some() { 100 } else { limit },
                     keyword,
                     scope: scope.into(),
-                    max_tokens,
+                    max_tokens: effective_max_tokens,
                 })
                 .await?;
             if json {
                 print_json(&response)?;
-            } else {
-                let memories = if let Some(id) = expand.as_deref() {
-                    let matched = response
-                        .memories
-                        .iter()
-                        .find(|memory| memory.id == id)
+            } else if let Some(id) = expand.as_deref() {
+                if let Some(matched) = response.memories.iter().find(|memory| memory.id == id) {
+                    print_memories(std::slice::from_ref(matched), true)?;
+                } else if response.omitted_ids.iter().any(|omitted| omitted == id) {
+                    // Если запись совпала по поиску, но вышла за предел 16K токенов,
+                    // дочитываем её напрямую через `memory_get`.
+                    let candidate_scopes = match scope {
+                        cli::RecallScopeArg::Project => {
+                            vec![hzr_protocol::MemoryWriteScope::Project]
+                        }
+                        cli::RecallScopeArg::Global => {
+                            vec![hzr_protocol::MemoryWriteScope::Global]
+                        }
+                        cli::RecallScopeArg::ProjectAndGlobal => vec![
+                            hzr_protocol::MemoryWriteScope::Project,
+                            hzr_protocol::MemoryWriteScope::Global,
+                        ],
+                    };
+                    let mut fetched = None;
+                    for write_scope in candidate_scopes {
+                        if let Ok(content) = client
+                            .memory_get(&hzr_protocol::MemoryGetApiRequest {
+                                workspace: workspace_text.clone(),
+                                id: id.to_owned(),
+                                scope: write_scope,
+                            })
+                            .await
+                        {
+                            fetched = Some(content);
+                            break;
+                        }
+                    }
+                    let content = fetched
                         .with_context(|| format!("memory {id} was not returned by this recall"))?;
-                    std::slice::from_ref(matched)
+                    println!("{}", content.summary);
+                    if let Some(raw) = &content.raw_excerpt {
+                        println!("\n{raw}");
+                    }
                 } else {
-                    response.memories.as_slice()
-                };
-                print_memories(memories, expand.is_some())?;
+                    bail!("memory {id} was not returned by this recall");
+                }
+            } else {
+                print_memories(response.memories.as_slice(), false)?;
                 if response.truncated {
                     let omitted = if response.omitted_ids.is_empty() {
                         String::new()
@@ -4639,42 +4793,57 @@ async fn execute_billing(config: &Config, command: BillingCommand, json: bool) -
             }
         }
         BillingCommand::Update { file, url } => {
+            const MAX_CATALOG_BYTES: usize = 1_048_576;
             let raw = if let Some(path) = file {
-                let bytes = read_bounded_regular_file(&path, 1_048_576).with_context(|| {
-                    format!(
-                        "pricing catalog must be a regular non-symlink file of at most 1 MiB: {}",
-                        path.display()
-                    )
-                })?;
+                let bytes =
+                    read_bounded_regular_file(&path, MAX_CATALOG_BYTES as u64).with_context(|| {
+                        format!(
+                            "pricing catalog must be a regular non-symlink file of at most 1 MiB: {}",
+                            path.display()
+                        )
+                    })?;
                 String::from_utf8(bytes).context("pricing catalog must be valid UTF-8")?
             } else {
                 let target_url = url.unwrap_or_else(|| {
-                    "https://raw.githubusercontent.com/heAdz0r/hzr/main/data/pricing/public-api-pricing-2026-12-24-v1.json".to_owned()
+                    "https://raw.githubusercontent.com/heAdz0r/hzr/main/data/pricing/latest.json"
+                        .to_owned()
                 });
                 if !target_url.starts_with("https://") {
                     bail!("billing catalog update URL must use https://");
                 }
+                // Принудительный HTTPS и ограничение числа редиректов для защиты от понижения протокола.
                 let http = reqwest::Client::builder()
+                    .https_only(true)
+                    .redirect(reqwest::redirect::Policy::limited(5))
                     .timeout(std::time::Duration::from_secs(15))
                     .user_agent(format!("hzr/{}", env!("CARGO_PKG_VERSION")))
                     .build()
                     .context("failed to build HTTP client for billing update")?;
-                let response = http
+                let mut response = http
                     .get(&target_url)
                     .send()
                     .await
                     .with_context(|| format!("failed to fetch pricing catalog from {target_url}"))?
                     .error_for_status()
                     .with_context(|| format!("pricing catalog request failed for {target_url}"))?;
-                let bytes = response
-                    .bytes()
-                    .await
-                    .context("failed to read pricing catalog response body")?;
-                if bytes.len() > 1_048_576 {
-                    bail!("pricing catalog response exceeds 1 MiB limit");
+                if let Some(content_length) = response.content_length() {
+                    if content_length > MAX_CATALOG_BYTES as u64 {
+                        bail!("pricing catalog response exceeds 1 MiB limit");
+                    }
                 }
-                String::from_utf8(bytes.to_vec())
-                    .context("pricing catalog response must be valid UTF-8")?
+                // Читаем тело ответа по чанкам с жёстким лимитом 1 MiB до аллокации всего буфера в RAM.
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .context("failed to read pricing catalog response body")?
+                {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_CATALOG_BYTES {
+                        bail!("pricing catalog response exceeds 1 MiB limit");
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                String::from_utf8(bytes).context("pricing catalog response must be valid UTF-8")?
             };
             let validated = validate_catalog_json(&raw)
                 .context("downloaded pricing catalog failed strict schema validation")?;

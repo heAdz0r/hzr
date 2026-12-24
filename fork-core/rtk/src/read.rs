@@ -125,7 +125,7 @@ pub fn run_window(file: &Path, window: Window) -> Result<()> {
 // 0.11.2: the former body of `run_window`, which now owns the timer
 fn run_window_bytes(timer: &tracking::TimedExecution, file: &Path, window: Window) -> Result<()> {
     use std::io::Read as _; // 0.11.2: timer passed in by run_window
-    let (bytes, cut) = if file == Path::new("-") {
+    let (bytes, _cut) = if file == Path::new("-") {
         let mut stdin = std::io::stdin().lock();
         match window {
             Window::Head(n) => head_window(&mut stdin, n)?,
@@ -152,15 +152,11 @@ fn run_window_bytes(timer: &tracking::TimedExecution, file: &Path, window: Windo
         }
     };
     {
+        // Точное окно head/tail: выводим байт-в-байт без служебного баннера в stderr,
+        // чтобы не нарушать контракт never_worse и точности окна.
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(&bytes).context("Failed to write output")?;
         stdout.flush().context("Failed to flush output")?;
-    }
-    if cut {
-        match window {
-            Window::Head(n) => eprintln!("[head: first {n} lines; the file continues]"),
-            Window::Tail(n) => eprintln!("[tail: last {n} lines; earlier lines omitted]"),
-        }
     }
     // Native head/tail would print the same bytes, so the counterfactual is the window.
     let shown = String::from_utf8_lossy(&bytes);
@@ -757,7 +753,8 @@ fn run_file(
     // Базовая линия сравнивается с эквивалентной исходной командой:
     // для `cat` с авто-ограничением (`default_output_budget` на файле >24 КБ) исходная команда
     // вывела бы весь файл (ограниченный потолком хоста), а не только первые 400 строк.
-    let baseline = if default_output_budget && max_lines.is_some() && from.is_none() && to.is_none() {
+    let baseline = if default_output_budget && max_lines.is_some() && from.is_none() && to.is_none()
+    {
         let cap = crate::tracking::host_output_ceiling_chars()
             .map_or(256 * 1024, |chars| chars.saturating_mul(4))
             .max(delivered.len());

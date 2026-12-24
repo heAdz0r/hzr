@@ -41,9 +41,9 @@ pub fn run(args: &[String], verbose: u8) -> Result<()> {
     // 0.11.0 (US-014, upstream aa40853/a7e7329): standard dotfile semantics — `-a`
     // and `-A` show dot entries, plain `ls` does not. `-A` still filters noise dirs.
     let show_dot = show_all
-        || args
-            .iter()
-            .any(|a| (a.starts_with('-') && !a.starts_with("--") && a.contains('A')) || a == "--almost-all");
+        || args.iter().any(|a| {
+            (a.starts_with('-') && !a.starts_with("--") && a.contains('A')) || a == "--almost-all"
+        });
 
     let flags: Vec<&str> = args
         .iter()
@@ -128,7 +128,13 @@ pub fn run(args: &[String], verbose: u8) -> Result<()> {
     let filtered = if long {
         compact_long(&raw, show_all, show_dot, target) // 0.11.2
     } else {
-        compact_ls(&raw, show_all, show_dot, std::io::stdout().is_terminal(), target) // 0.11.2
+        compact_ls(
+            &raw,
+            show_all,
+            show_dot,
+            std::io::stdout().is_terminal(),
+            target,
+        ) // 0.11.2
     };
     // 0.11.2: the baseline is what the caller's own `ls` prints, not rtk's internal `ls -la`.
     let baseline = native_view(&raw, long, show_all, show_dot);
@@ -243,52 +249,108 @@ fn native_view(raw: &str, long: bool, show_all: bool, show_dot: bool) -> String 
     view // 0.11.2
 }
 
-/// 0.11.2: `ls -l` keeps every column the caller asked for, in ls's own order (so `-t`
-/// and `-S` still sort); only the padding is squeezed and noise directories are named.
+/// Преобразует символьные права доступа `ls -l` (например `drwxr-xr-x@`, `-rw-r--r--`)
+/// в компактную восьмеричную форму (`755`, `644`, `4755`).
+fn perms_to_octal(perms: &str) -> String {
+    let bytes = perms.as_bytes();
+    if bytes.len() < 10 || !bytes[1..10].is_ascii() {
+        return perms.to_string();
+    }
+    let mut special = 0u8;
+    let triplet = |slice: &[u8], special_bit: u8, exec_special: (u8, u8), special_acc: &mut u8| {
+        let mut val = 0u8;
+        if slice[0] == b'r' {
+            val |= 4;
+        }
+        if slice[1] == b'w' {
+            val |= 2;
+        }
+        match slice[2] {
+            b'x' => val |= 1,
+            c if c == exec_special.0 => {
+                val |= 1;
+                *special_acc |= special_bit;
+            }
+            c if c == exec_special.1 => {
+                *special_acc |= special_bit;
+            }
+            _ => {}
+        }
+        val
+    };
+    let u = triplet(&bytes[1..4], 4, (b's', b'S'), &mut special);
+    let g = triplet(&bytes[4..7], 2, (b's', b'S'), &mut special);
+    let o = triplet(&bytes[7..10], 1, (b't', b'T'), &mut special);
+    if special > 0 {
+        format!("{special}{u}{g}{o}")
+    } else {
+        format!("{u}{g}{o}")
+    }
+}
+
+/// Компактное представление `ls -l` / `ls -la`: каталоги первыми (с завершающим `/`),
+/// права в восьмеричном виде, человекочитаемый размер файлов, без шумных колонок владельца и дат.
 fn compact_long(raw: &str, show_all: bool, show_dot: bool, target: &str) -> String {
-    let ignore_dirs = crate::config::Config::merged_ignore_dirs(NOISE_DIRS); // 0.11.2
-    let mut out = String::new(); // 0.11.2
-    let mut hidden_names: Vec<&str> = Vec::new(); // 0.11.2
-    let (mut listed, mut total) = (0usize, 0usize); // 0.11.2
+    let ignore_dirs = crate::config::Config::merged_ignore_dirs(NOISE_DIRS);
+    let mut hidden_names: Vec<&str> = Vec::new();
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+
     for line in raw.lines() {
         let Some((columns, name)) = split_long_line(line) else {
-            continue; // 0.11.2: the `total` line
+            continue;
         };
         if name == "." || name == ".." || (!show_dot && name.starts_with('.')) {
-            continue; // 0.11.2
+            continue;
         }
         if !show_all && ignore_dirs.iter().any(|dir| dir == name) {
-            hidden_names.push(name); // 0.11.2
+            hidden_names.push(name);
             continue;
         }
-        total += 1; // 0.11.2
-        if listed == LS_MAX_ENTRIES {
-            continue;
+        let octal = perms_to_octal(columns[0]);
+        if columns[0].starts_with('d') {
+            dirs.push(format!("{octal}  {name}/\n"));
+        } else {
+            // Если `-lh` уже вернул человекочитаемый размер, оставляем его как есть;
+            // числовые байты форматируем через `human_size`.
+            let size = columns[4]
+                .parse::<u64>()
+                .map(human_size)
+                .unwrap_or_else(|_| columns[4].to_string());
+            files.push(format!("{octal}  {name}  {size}\n"));
         }
-        out.push_str(&columns.join(" ")); // 0.11.2
-        out.push(' '); // 0.11.2
-        out.push_str(name); // 0.11.2
-        out.push('\n'); // 0.11.2
-        listed += 1; // 0.11.2
     }
+
+    let total = dirs.len() + files.len();
     if total == 0 && hidden_names.is_empty() {
-        return "(empty)\n".to_string(); // 0.11.2
+        return "(empty)\n".to_string();
     }
+
+    let mut out = String::new();
+    let mut listed = 0usize;
+    for entry in dirs.iter().chain(files.iter()) {
+        if listed == LS_MAX_ENTRIES {
+            break;
+        }
+        out.push_str(entry);
+        listed += 1;
+    }
+
     if listed < total {
         out.push_str(&format!(
             "+{} more; full listing: HZR_RAW_FIDELITY=1 HZR_RAW_FIDELITY_REASON=complete_log hzr exec run 'ls -la {}'\n",
             total - listed,
             target.replace('\'', "'\\''")
-        )); // 0.11.2
+        ));
     }
     if !hidden_names.is_empty() {
         out.push_str(&format!(
             "({} noise hidden: {}; -a shows)\n",
             hidden_names.len(),
             hidden_names.join(", ")
-        )); // 0.11.2
+        ));
     }
-    out // 0.11.2
+    out
 }
 
 /// Entries listed before the rest goes behind the recovery line. (0.11.0, US-014)
@@ -405,7 +467,11 @@ fn compact_ls(
         ));
     }
     if hidden > 0 {
-        out.push_str(&format!("({} noise hidden: {}; -a shows)\n", hidden, hidden_names.join(", ")));
+        out.push_str(&format!(
+            "({} noise hidden: {}; -a shows)\n",
+            hidden,
+            hidden_names.join(", ")
+        ));
     }
 
     if include_summary {
@@ -464,9 +530,18 @@ drwxr-xr-x  3 u g   96 Jan  1 00:00 src\n\
         std::fs::create_dir(dir.path().join("src")).expect("dir"); // 0.11.2
         std::os::unix::fs::symlink("a.txt", dir.path().join("link")).expect("symlink"); // 0.11.2
         let internal = real_ls(&["-la"], dir.path()); // 0.11.2
-        assert_eq!(native_view(&internal, false, false, false), real_ls(&[], dir.path())); // 0.11.2
-        assert_eq!(native_view(&internal, false, false, true), real_ls(&["-A"], dir.path())); // 0.11.2
-        assert_eq!(native_view(&internal, false, true, true), real_ls(&["-a"], dir.path())); // 0.11.2
+        assert_eq!(
+            native_view(&internal, false, false, false),
+            real_ls(&[], dir.path())
+        ); // 0.11.2
+        assert_eq!(
+            native_view(&internal, false, false, true),
+            real_ls(&["-A"], dir.path())
+        ); // 0.11.2
+        assert_eq!(
+            native_view(&internal, false, true, true),
+            real_ls(&["-a"], dir.path())
+        ); // 0.11.2
         let entries = |listing: &str| -> Vec<String> {
             listing
                 .lines()
@@ -478,19 +553,48 @@ drwxr-xr-x  3 u g   96 Jan  1 00:00 src\n\
             entries(&native_view(&internal, true, false, false)),
             entries(&real_ls(&["-l"], dir.path()))
         ); // 0.11.2
-        assert!(internal.len() > 3 * real_ls(&[], dir.path()).len(), "fixture shows the inflation"); // 0.11.2
+        assert!(
+            internal.len() > 3 * real_ls(&[], dir.path()).len(),
+            "fixture shows the inflation"
+        ); // 0.11.2
     }
 
     #[test]
-    fn long_format_keeps_permissions_owner_size_and_dates() {
-        let out = compact_long(LS_WITH_DOTS, false, false, "."); // 0.11.2
-        assert!(out.contains("-rw-r--r-- 1 u g 100 Jan 1 00:00 main.rs"), "{out}"); // 0.11.2
-        assert!(out.contains("drwxr-xr-x 3 u g 96 Jan 1 00:00 src"), "{out}"); // 0.11.2
-        assert!(!out.contains(".env") && !out.contains("total"), "{out}"); // 0.11.2
-        assert!(out.contains("(1 noise hidden: node_modules; -a shows)"), "{out}"); // 0.11.2
-        let all = compact_long(LS_WITH_DOTS, true, true, "."); // 0.11.2
-        assert!(all.contains("-rw-r--r-- 1 u g 12 Jan 1 00:00 .env"), "{all}"); // 0.11.2
-        assert!(all.contains("node_modules") && !all.contains("noise hidden"), "{all}"); // 0.11.2
+    fn long_format_compacts_perms_dirs_and_sizes() {
+        let out = compact_long(LS_WITH_DOTS, false, false, ".");
+        assert!(out.starts_with("755  src/\n644  main.rs  100B\n"), "{out}");
+        assert!(!out.contains(".env") && !out.contains("total"), "{out}");
+        assert!(!out.contains("Jan"), "{out}");
+        assert!(
+            out.contains("(1 noise hidden: node_modules; -a shows)"),
+            "{out}"
+        );
+
+        let all = compact_long(LS_WITH_DOTS, true, true, ".");
+        // Каталоги идут первыми, затем файлы (включая скрытые при -a).
+        assert!(all.contains("755  .github/\n"), "{all}");
+        assert!(all.contains("755  node_modules/\n"), "{all}");
+        assert!(all.contains("755  src/\n"), "{all}");
+        assert!(all.contains("644  .env  12B\n"), "{all}");
+        assert!(all.contains("644  main.rs  100B\n"), "{all}");
+        assert!(
+            all.find("src/").unwrap() < all.find(".env").unwrap(),
+            "dirs must precede files: {all}"
+        );
+        assert!(!all.contains("noise hidden"), "{all}");
+    }
+
+    #[test]
+    fn long_format_preserves_symlinks_and_special_octal_bits() {
+        let raw = "total 8\n\
+-rwsr-xr-x@ 1 root wheel 29812 Sep 25 23:19 activation.rs\n\
+drwxrwxrwt  2 root wheel    64 Sep 25 23:19 tmpdir\n\
+lrwxr-xr-x  1 user staff    10 Jan  1 00:00 link -> target\n";
+        let out = compact_long(raw, true, true, ".");
+        assert_eq!(
+            out,
+            "1777  tmpdir/\n4755  activation.rs  29.1K\n755  link -> target  10B\n"
+        );
     }
 
     #[test]
@@ -498,12 +602,21 @@ drwxr-xr-x  3 u g   96 Jan  1 00:00 src\n\
         let out = compact_ls(LS_WITH_DOTS, false, false, false, ".");
         assert!(!out.contains(".env") && !out.contains(".github"), "{out}");
         assert!(out.contains("src/") && out.contains("main.rs"), "{out}");
-        assert!(out.contains("(1 noise hidden: node_modules; -a shows)"), "{out}");
+        assert!(
+            out.contains("(1 noise hidden: node_modules; -a shows)"),
+            "{out}"
+        );
         let almost_all = compact_ls(LS_WITH_DOTS, false, true, false, ".");
-        assert!(almost_all.contains(".env") && almost_all.contains(".github/"), "{almost_all}");
+        assert!(
+            almost_all.contains(".env") && almost_all.contains(".github/"),
+            "{almost_all}"
+        );
         assert!(!almost_all.contains("node_modules/"), "{almost_all}");
         let all = compact_ls(LS_WITH_DOTS, true, true, false, ".");
-        assert!(all.contains("node_modules/") && !all.contains("noise hidden"), "{all}");
+        assert!(
+            all.contains("node_modules/") && !all.contains("noise hidden"),
+            "{all}"
+        );
     }
 
     #[test]
@@ -513,7 +626,10 @@ drwxr-xr-x  3 u g   96 Jan  1 00:00 src\n\
             raw.push_str(&format!("-rw-r--r--  1 u g  1 Jan  1 00:00 f{i}.txt\n"));
         }
         let out = compact_ls(&raw, false, false, false, "big dir");
-        assert_eq!(out.lines().filter(|l| l.starts_with('f')).count(), LS_MAX_ENTRIES);
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with('f')).count(),
+            LS_MAX_ENTRIES
+        );
         assert!(out.contains("+25 more; full listing:"), "{out}");
         assert!(out.contains("hzr exec run 'ls -la big dir'"), "{out}");
     }
@@ -552,7 +668,10 @@ drwxr-xr-x  3 u g   96 Jan  1 00:00 src\n\
         assert!(!output.contains("node_modules/"));
         assert!(!output.contains(".git/"));
         assert!(!output.contains("target/"));
-        assert!(output.contains("(3 noise hidden: node_modules, .git, target; -a shows)"), "{output}");
+        assert!(
+            output.contains("(3 noise hidden: node_modules, .git, target; -a shows)"),
+            "{output}"
+        );
         assert!(output.contains("src/"));
         assert!(output.contains("main.rs"));
     }

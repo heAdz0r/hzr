@@ -491,3 +491,57 @@ async fn background_compaction_archives_old_terminal_records_and_keeps_recent_on
             .is_some()
     );
 }
+
+#[test]
+fn note_output_directory_invalidates_cache_without_double_counting_spilled_bytes() {
+    let directory = tempfile::tempdir().expect("store fixture");
+    let jobs = ExecJobs::new(directory.path()).expect("store");
+    let id = uuid::Uuid::new_v4().to_string();
+    let output_dir = jobs.directory.join(format!("{id}.output"));
+    fs::create_dir(&output_dir).expect("output dir");
+    fs::write(output_dir.join("stdout"), vec![b'x'; 4096]).expect("spilled stdout");
+
+    // Сценарий: кэш уже пересканировал каталог, когда `.output` уже лежал на диске.
+    jobs.refresh_usage_cache().expect("refresh usage cache");
+    let exact_bytes = jobs.lock_cache().bytes;
+    assert!(exact_bytes >= 4096);
+
+    // Повторное уведомление о `.output` должно сбросить кэш, а не прибавить 4096 повторно.
+    jobs.note_output_directory(&id);
+    assert!(!jobs.lock_cache().valid);
+
+    jobs.reserve_record_capacity(0, &crate::approval::ApprovalStore::default())
+        .expect("re-scan succeeds");
+    let after_bytes = jobs.lock_cache().bytes;
+    assert_eq!(
+        after_bytes, exact_bytes,
+        "spilled output bytes must never be double-counted"
+    );
+}
+
+#[test]
+fn write_record_invalidates_cache_within_racy_fs_window() {
+    let directory = tempfile::tempdir().expect("store fixture");
+    let jobs = ExecJobs::new(directory.path()).expect("store");
+    // Сразу после создания каталога его `mtime` гарантированно попадает в `RACY_FS_WINDOW`.
+    assert!(jobs.lock_cache().valid);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let record = JobRecord {
+        workspace: directory.path().canonicalize().expect("workspace"),
+        request_hash: "racy-fixture".into(),
+        snapshot: ExecJobSnapshot {
+            delivery: None,
+            operation_id: id,
+            state: ExecJobState::Completed,
+            revision: 2,
+            outcome: None,
+            error: None,
+        },
+    };
+    jobs.write_record(&record).expect("write record");
+    assert!(
+        !jobs.lock_cache().valid,
+        "write_record must invalidate cache when directory mtime is within RACY_FS_WINDOW"
+    );
+}

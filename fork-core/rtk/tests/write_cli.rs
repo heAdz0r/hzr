@@ -183,7 +183,11 @@ fn write_create_new_file_honours_the_umask() {
         .arg(&file)
         .output()
         .expect("run rtk write create");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr)); // 0.11.2
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    ); // 0.11.2
     let mode = fs::metadata(&file).expect("created").permissions().mode() & 0o777; // 0.11.2
     assert_eq!(mode, 0o644, "new file mode {mode:o}"); // 0.11.2
 }

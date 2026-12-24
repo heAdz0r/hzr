@@ -384,9 +384,22 @@ fn run_diff(
     global_args: &[String],
 ) -> Result<()> {
     let timer = tracking::TimedExecution::start();
-    let exact = args.iter().map(String::as_str).take_while(|arg| *arg != "--").any(|arg| matches!(arg,
-        "--check" | "--quiet" | "--exit-code" | "--stat" | "--numstat" | "--shortstat" | "--no-compact"
-    ));
+    let exact = args
+        .iter()
+        .map(String::as_str)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| {
+            matches!(
+                arg,
+                "--check"
+                    | "--quiet"
+                    | "--exit-code"
+                    | "--stat"
+                    | "--numstat"
+                    | "--shortstat"
+                    | "--no-compact"
+            )
+        });
     if exact {
         // Status-bearing modes must run once and retain native bytes, including
         // diagnostics on stdout. --no-compact is HZR/RTK's option, not Git's.
@@ -394,8 +407,12 @@ fn run_diff(
         cmd.arg("diff");
         let mut paths = false;
         for arg in args {
-            if arg == "--" { paths = true; }
-            if paths || arg != "--no-compact" { cmd.arg(arg); }
+            if arg == "--" {
+                paths = true;
+            }
+            if paths || arg != "--no-compact" {
+                cmd.arg(arg);
+            }
         }
         let output = cmd.output().context("Failed to run git diff")?;
         return emit_exact_diff(&timer, args, output);
@@ -422,10 +439,12 @@ fn run_diff(
     // An explicit `--color` from the caller outranks the hardening; RTK renders
     // its own output, so the escapes go before parsing. (0.11.0, US-006)
     let stat_stdout = crate::utils::strip_ansi(&String::from_utf8_lossy(&output.stdout));
-    if verbose > 0 { eprintln!("Git diff summary:"); }
+    if verbose > 0 {
+        eprintln!("Git diff summary:");
+    }
     let diff_stdout = crate::utils::strip_ansi(&String::from_utf8_lossy(&diff_output.stdout));
     let printed = if !diff_stdout.is_empty() {
-        let header = format!("{}\n\n--- Changes ---\n", stat_stdout.trim());
+        let header = format!("{}\n\nChanges:\n", stat_stdout.trim());
         let compacted = compact_diff_within_host(&diff_stdout, max_lines, header.len()); // 0.10.0
         format!("{header}{compacted}")
     } else {
@@ -447,31 +466,50 @@ fn run_diff(
     );
     println!("{shown}");
     let mut error_output = std::io::stderr().lock();
-    error_output.write_all(&stderr).context("Failed to write git diff stderr")?;
-    error_output.flush().context("Failed to flush git diff stderr")?;
+    error_output
+        .write_all(&stderr)
+        .context("Failed to write git diff stderr")?;
+    error_output
+        .flush()
+        .context("Failed to flush git diff stderr")?;
     Ok(())
 }
 
 /// Emit both native streams and durably attempt the receipt before propagating status.
-fn emit_exact_diff(timer: &tracking::TimedExecution, args: &[String], output: std::process::Output) -> Result<()> {
-    let raw = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+fn emit_exact_diff(
+    timer: &tracking::TimedExecution,
+    args: &[String],
+    output: std::process::Output,
+) -> Result<()> {
+    let raw = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let _ = timer.track(
         &format!("git diff {}", args.join(" ")),
         &format!("rtk git diff {} (exact)", args.join(" ")),
-        &raw, &raw,
+        &raw,
+        &raw,
     );
     {
         let mut stdout = std::io::stdout().lock();
-        stdout.write_all(&output.stdout).context("Failed to write git diff stdout")?;
+        stdout
+            .write_all(&output.stdout)
+            .context("Failed to write git diff stdout")?;
         stdout.flush().context("Failed to flush git diff stdout")?;
     }
     {
         let mut stderr = std::io::stderr().lock();
-        stderr.write_all(&output.stderr).context("Failed to write git diff stderr")?;
+        stderr
+            .write_all(&output.stderr)
+            .context("Failed to write git diff stderr")?;
         stderr.flush().context("Failed to flush git diff stderr")?;
     }
     let code = crate::stream::status_to_exit_code(output.status);
-    if code != 0 { std::process::exit(code); }
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
 }
 
@@ -581,7 +619,7 @@ fn run_show(
 
     if !diff_text.is_empty() {
         if verbose > 0 {
-            printed.push_str("\n\n--- Changes ---");
+            printed.push_str("\n\nChanges:");
         }
         let compacted = compact_diff_within_host(diff_text, max_lines, printed.len()); // 0.10.0
         printed.push('\n');
@@ -619,8 +657,10 @@ fn show_rev_args(args: &[String]) -> Vec<String> {
             continue;
         }
         let a = arg.as_str();
-        let rtk_owned = matches!(a, "-p" | "-u" | "--patch" | "-W" | "--function-context" | "--oneline")
-            || (a.starts_with("-U") && a[2..].bytes().all(|b| b.is_ascii_digit()))
+        let rtk_owned = matches!(
+            a,
+            "-p" | "-u" | "--patch" | "-W" | "--function-context" | "--oneline"
+        ) || (a.starts_with("-U") && a[2..].bytes().all(|b| b.is_ascii_digit()))
             || a.starts_with("--unified");
         if !rtk_owned {
             out.push(arg.clone());
@@ -649,7 +689,7 @@ fn blob_show_target(args: &[String], global_args: &[String]) -> Option<(String, 
         return None;
     }
     let explicit_blob_syntax = is_blob_show_arg(candidate);
-    let bare_sha = !explicit_blob_syntax && !candidate.starts_with('-') && looks_like_hex_object_id(candidate);
+    let bare_sha = !explicit_blob_syntax && looks_like_hex_object_id(candidate);
     if !explicit_blob_syntax && !bare_sha {
         return None;
     }
@@ -1180,9 +1220,9 @@ fn run_log(
     // Post-process: truncate long messages, cap lines
     let filtered = filter_log_output(&stdout, limit);
     let mut filtered = crate::guard::never_worse_content(&stdout, &filtered).to_string(); // 0.10.0: content guard
-    // 0.11.0 (US-006, upstream 5d3c1e5/4a2e58d): RTK injected `-10`, so say so —
-    // but only when a commit past the limit really exists. Asking git for it is
-    // immune to every output shape (`--oneline`, `--graph`, colour, SHA-256).
+                                                                                          // 0.11.0 (US-006, upstream 5d3c1e5/4a2e58d): RTK injected `-10`, so say so —
+                                                                                          // but only when a commit past the limit really exists. Asking git for it is
+                                                                                          // immune to every output shape (`--oneline`, `--graph`, colour, SHA-256).
     if !has_limit_flag && log_has_commit_past(args, limit, global_args) {
         if !filtered.ends_with('\n') {
             filtered.push('\n');
@@ -1221,7 +1261,10 @@ fn log_has_commit_past(args: &[String], limit: usize, global_args: &[String]) ->
         if let Some(value) = arg.strip_prefix("--skip=") {
             skip = skip.saturating_add(value.parse().unwrap_or(0));
         } else if arg == "--skip" {
-            let value = iter.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let value = iter
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
             skip = skip.saturating_add(value);
         } else if arg == "--output" {
             iter.next();
@@ -1573,9 +1616,9 @@ fn run_status(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
 
         // 0.11.0 (upstream PRs #3183/#2573): machine formats are a protocol, byte for
         // byte — the filter dropped the final newline of `--porcelain=v2`.
-        let machine = args.iter().any(|a| {
-            a.starts_with("--porcelain") || a == "-z" || a == "--null"
-        });
+        let machine = args
+            .iter()
+            .any(|a| a.starts_with("--porcelain") || a == "-z" || a == "--null");
         if machine {
             std::io::stdout().lock().write_all(&output.stdout)?;
             std::io::stderr().lock().write_all(&output.stderr)?;
@@ -1685,7 +1728,15 @@ fn run_add(args: &[String], verbose: u8, global_args: &[String]) -> Result<()> {
         || before_args.clone().any(|a| {
             matches!(
                 a.as_str(),
-                "-n" | "--dry-run" | "-v" | "--verbose" | "-p" | "--patch" | "-i" | "--interactive" | "-e" | "--edit"
+                "-n" | "--dry-run"
+                    | "-v"
+                    | "--verbose"
+                    | "-p"
+                    | "--patch"
+                    | "-i"
+                    | "--interactive"
+                    | "-e"
+                    | "--edit"
             )
         });
     if own_report {
@@ -2154,6 +2205,18 @@ fn run_branch(args: &[String], verbose: u8, global_args: &[String]) -> Result<()
 
     let output = cmd.output().context("Failed to run git branch")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        // При ошибке `git branch` (например вне git-репозитория) возвращаем реальный код выхода и stderr.
+        let raw = crate::utils::make_raw(&stdout, &stderr);
+        timer.track(
+            &format!("git branch {}", args.join(" ")),
+            &format!("rtk git branch {}", args.join(" ")),
+            &raw,
+            &raw,
+        );
+        exit_with_git_failure("git branch", &stdout, &stderr, output.status);
+    }
     let raw = stdout.to_string();
 
     let filtered = filter_branch_output(&stdout);
@@ -3087,14 +3150,23 @@ mod tests {
                 "diff --git a/f{file}.rs b/f{file}.rs\n--- a/f{file}.rs\n+++ b/f{file}.rs\n@@ -1,0 +1,120 @@\n"
             ));
             for line in 0..120 {
-                diff.push_str(&format!("+let value_{line} = compute_something_long({line});\n"));
+                diff.push_str(&format!(
+                    "+let value_{line} = compute_something_long({line});\n"
+                ));
             }
         }
         let fitted = compact_diff_within_host(&diff, None, 2_000);
         let ceiling = crate::tracking::host_output_ceiling_chars().unwrap_or(usize::MAX);
-        assert!(fitted.chars().count() + 2_000 <= ceiling, "{} chars", fitted.len());
+        assert!(
+            fitted.chars().count() + 2_000 <= ceiling,
+            "{} chars",
+            fitted.len()
+        );
         assert!(fitted.ends_with(DIFF_RECOVERY_HINT));
-        assert_eq!(compact_diff_within_host(&diff, Some(40), 0), compact_diff(&diff, 40));
+        assert_eq!(
+            compact_diff_within_host(&diff, Some(40), 0),
+            compact_diff(&diff, 40)
+        );
     }
 
     // 0.10.0: leading context survives and any truncation names the recovery route
@@ -3387,7 +3459,10 @@ no changes added to commit (use "git add" and/or "git commit -a")
     fn test_filter_status_with_args_does_not_break_on_matching_filename() {
         let output = "?? nothing to commit, working tree clean.txt\n M src/real_change.rs\n";
         let result = filter_status_with_args(output);
-        assert!(result.contains("nothing to commit, working tree clean.txt"), "{result}");
+        assert!(
+            result.contains("nothing to commit, working tree clean.txt"),
+            "{result}"
+        );
         assert!(result.contains("src/real_change.rs"), "{result}");
     }
 

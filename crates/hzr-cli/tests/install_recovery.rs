@@ -236,3 +236,90 @@ fn completed_install_journal_moves_from_workspace_a_to_b() {
         .expect("install transaction check");
     assert_eq!(install_check["status"], "pass");
 }
+
+#[test]
+fn install_force_preserves_git_tracked_agents_and_claude_managed_blocks_without_backups() {
+    let fixture = tempdir().expect("fixture");
+    let home = fixture.path().join("home");
+    let workspace = fixture.path().join("repo");
+    let data = fixture.path().join("data");
+    let prefix = fixture.path().join("bin");
+    fs::create_dir_all(&home).expect("home");
+    fs::create_dir_all(&workspace).expect("workspace");
+
+    // Инициализируем git-репозиторий с закоммиченными `AGENTS.md` и `CLAUDE.md`,
+    // содержащими управляемый блок HZR.
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test@hzr.invalid"],
+        vec!["config", "user.name", "HZR Test"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&workspace)
+                .status()
+                .expect("git init/config")
+                .success()
+        );
+    }
+    let managed_block = "# Repo Rules\n\n<!-- hzr:begin managed agent contract — do not edit inside -->\n# HZR (managed)\n<!-- hzr:end managed agent contract -->\n";
+    fs::write(workspace.join("AGENTS.md"), managed_block).expect("write AGENTS.md");
+    fs::write(workspace.join("CLAUDE.md"), managed_block).expect("write CLAUDE.md");
+    assert!(
+        Command::new("git")
+            .args(["add", "AGENTS.md", "CLAUDE.md"])
+            .current_dir(&workspace)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "track AGENTS.md and CLAUDE.md"])
+            .current_dir(&workspace)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+
+    let config = fixture.path().join("config.toml");
+    fs::write(
+        &config,
+        format!("data_dir = {data:?}\n\n[engines]\nauto_start_icm = false\nauto_index = false\n"),
+    )
+    .expect("config fixture");
+
+    let output = install_command(&home, &workspace, &config, &prefix)
+        .output()
+        .expect("run hzr install --force");
+    assert!(
+        output.status.success(),
+        "hzr install --force failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Закоммиченные управляемые блоки должны остаться на месте без обрезания.
+    let agents_after = fs::read_to_string(workspace.join("AGENTS.md")).expect("read AGENTS.md");
+    let claude_after = fs::read_to_string(workspace.join("CLAUDE.md")).expect("read CLAUDE.md");
+    assert!(
+        agents_after.contains("<!-- hzr:begin managed agent contract"),
+        "AGENTS.md managed block was stripped:\n{agents_after}"
+    );
+    assert!(
+        claude_after.contains("<!-- hzr:begin managed agent contract"),
+        "CLAUDE.md managed block was stripped:\n{claude_after}"
+    );
+
+    // В рабочем дереве не должно оставаться файлов `.hzr-backup-*`.
+    let backups: Vec<_> = fs::read_dir(&workspace)
+        .expect("read workspace")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".hzr-backup-"))
+        .collect();
+    assert!(
+        backups.is_empty(),
+        "unexpected .hzr-backup-* files left in tracked workspace: {backups:?}"
+    );
+}

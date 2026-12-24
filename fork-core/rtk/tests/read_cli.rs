@@ -245,10 +245,7 @@ fn read_range_line_numbers_keep_source_coordinates() {
         .expect("run ranged rtk read with line numbers");
 
     assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "3\tthree\n4\tfour\n"
-    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "3\tthree\n4\tfour\n");
 }
 
 // ── Binary detection ────────────────────────────────────────
@@ -356,7 +353,10 @@ fn read_small_markdown_is_exact_without_a_digest() {
         .expect("run rtk read small markdown");
 
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), markdown.trim_end());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        markdown.trim_end()
+    );
 }
 
 #[test]

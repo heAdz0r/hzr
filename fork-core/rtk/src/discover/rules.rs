@@ -65,9 +65,9 @@ pub const RULES: &[RtkRule] = &[
         subcmd_status: &[],
     },
     RtkRule {
-        // Поддержка +toolchain, глобальных префикс-флагов (-Z, --manifest-path, -q, --color и др.)
-        // и встроенных алиасов cargo (`t`, `b`, `c`, `r`).
-        pattern: r"^(?:[^[:space:]]+/)?cargo\s+(?:\+[^[:space:]]+\s+)?(?:(?:--manifest-path|--color|--config|--target-dir|-Z|-C)(?:=\S+|\s+\S+)\s+|(?:-q|--quiet|-v+|--verbose|--frozen|--locked|--offline)\s+)*(build|b|test|t|clippy|check|c|fmt|install|nextest|run|r)(\s|$)",
+        // Поддержка +toolchain, глобальных префикс-флагов (-Z, --manifest-path, -q, --color и др.,
+        // включая слитные `-Zunstable-options` и `-C/path`) и встроенных алиасов cargo (`t`, `b`, `c`, `r`).
+        pattern: r"^(?:[^[:space:]]+/)?cargo\s+(?:\+[^[:space:]]+\s+)?(?:(?:--manifest-path|--color|--config|--target-dir)(?:=\S+|\s+\S+)\s+|(?:-Z|-C)(?:\S+|\s+\S+)\s+|(?:-q|--quiet|-v+|--verbose|--frozen|--locked|--offline)\s+)*(build|b|test|t|clippy|check|c|fmt|install|nextest|run|r)(\s|$)",
         rtk_cmd: "rtk cargo",
         rewrite_prefixes: &["cargo"],
         category: "Cargo",

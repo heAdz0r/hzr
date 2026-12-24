@@ -1,9 +1,9 @@
-# HZR 0.13.0 — fork-core parity ledger
+# HZR 0.13.1 — fork-core parity ledger
 
 **Audit date:** 2026-12-24
-**Status:** HZR 0.13.0 preserves the imported command surface while improving security, diagnostic fidelity, effective routing, and honest accounting. Current changes remain subject to the complete deterministic gate.
+**Status:** HZR 0.13.1 preserves the imported command surface while improving security, diagnostic fidelity, filter compactness, effective routing, and honest accounting. Current changes remain subject to the complete deterministic gate.
 **Import baseline:** exact `heAdz0r/rtk` worktree snapshot `0.44.1-fork.1` at HZR tag `v0.1.0`
-**Current runtime core:** HZR-owned evolvable `fork-core/rtk` `1.4.0-fork.1`, derived from that complete baseline and synced selectively with upstream `rtk-ai/rtk` v1.4.0 (Apache-2.0 `src/` and `text/` only)
+**Current runtime core:** HZR-owned evolvable `fork-core/rtk` `1.4.0-fork.2`, derived from that complete baseline and synced selectively with upstream `rtk-ai/rtk` v1.4.0 (Apache-2.0 `src/` and `text/` only)
 
 This ledger distinguishes between four verifiable assertions:
 
@@ -19,7 +19,7 @@ This ledger distinguishes between four verifiable assertions:
 | Source | `https://github.com/heAdz0r/rtk.git` |
 | Branch at capture | `feat/upstream-0.42-fork.1` |
 | Source HEAD | `5f403c465cbdbe148e9ca03e0ac8e856eef0bfee` |
-| Effective version | `1.4.0-fork.1` (current engine; the `v0.1.0` import was `0.44.1-fork.1`) |
+| Effective version | `1.4.0-fork.2` (current engine; the `v0.1.0` import was `0.44.1-fork.1`) |
 | Included files | 516 existing tracked/untracked non-ignored files |
 | Recorded tracked deletions | 4 |
 | Canonical snapshot schema | `hzr-fork-snapshot-v2-tsv`, hex-encoded paths |
@@ -41,6 +41,53 @@ The 0.6.0 gate verified current engine manifest
 `be0459b8d4dde1a76dcfe836afd77fe0432cf5cb22e83845c522c4568f6a3f53`, 1,940 passed tests,
 one intentionally ignored test, a 528-file current-engine set, and the reviewed 141-warning
 inherited Clippy ratchet, whose count and recorded hash are both unchanged from 0.5.0.
+
+### 0.13.1 benchmark-driven filter improvements & security hardening (fork-core `1.4.0-fork.2`)
+
+Head-to-head isolated benchmarking against upstream `rtk-ai/rtk` `v1.4.0` (`53db0fe8254a`,
+both default and `--no-default-features` builds, 36 overlapping command cases under the
+30,000-char host-visible cap) plus a full line-by-line post-`0.13.0` security audit drove
+the `1.4.0-fork.2` delta:
+
+- **Security & permissions hardening:**
+  - `permissions.rs` now evaluates `contains_unattestable_construct` and
+    `ansi_c_quote_defeats_lexer` across all line-continuation variants (closing `$\<NL>(`
+    and ANSI-C quote `Allow` bypasses) and uses quote/escape-aware `bash_join_continuations`
+    in `command_matches_pattern`.
+  - Double-quoted `sh -c "..."` payloads are unescaped before continuation evaluation so
+    `sh -c "git \\<NL>push"` is caught as `Deny`.
+  - `discover/registry.rs` rejects `RTK_*`, `HZR_*`, `LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`,
+    `CDPATH`, and `IFS` (in addition to `PATH`) in `export` prefix unwrapping, validates POSIX
+    variable identifiers, and replaces regex continuation collapsing with quote/escape-aware
+    normalizing.
+  - `hzr-exec` passes `--` after `rtk proxy` and rejects leading-hyphen proxy programs;
+    `tracking.rs` routes `E9DiagnosticBypass`, `E3InterpreterRead`, and `E6NestedUnboundedReader`
+    to `Bypassed`.
+- **Correctness & crash fixes:**
+  - Fixed UTF-8 char-boundary panic in `cargo_cmd.rs::extract_nextest_count` on multi-byte
+    characters preceding counts.
+  - Fixed `git.rs::run_branch` silently exiting `0` with 0 bytes on failure (`fatal: not a
+    git repository`).
+  - Preserved `guard_exit` failure notices on silent non-zero exits via `never_worse_for_exit`
+    across `bun`, `tsc`, `vitest`, `cargo`, `go`, `pytest`, and `pnpm`; recognized `timeout` /
+    `timed out` in `guard::looks_failed`; fixed `pnpm outdated` non-zero false-green output.
+  - Fixed `search.rs::show_file` engine-aware short-option cluster parsing (`rg -g*.h`,
+    `rg -r`, `grep -dread`) and generalized BusyBox/BSD `grep` fallback to non-zero exits.
+  - Added attached `(?:-Z|-C)\S+` support in `cargo` rewrite rules, `-s`/`--color-words` in
+    `filters/jj.toml`, `rgai` plain-fallback overflow footer, and UTF-8 safe `log_cmd`
+    truncation.
+- **Filter compactness & zero never-worse violations (HZR `0.13.1` **43.1%** vs upstream `v1.4.0` **31.9%** host-visible savings across 36 commands, **0** never-worse violations):**
+  - Compact `ls -la` output (grouped directories, octal permissions, human sizes): `2,283 B → 921 B`.
+  - Deduplicated failing `pytest` (`898 B → 331 B`) and `bun test` (`1,067 B → 389 B` fail,
+    `73 B → 54 B` pass) while preserving 100% of failing test names, locations, and assertions.
+  - Eliminated all 4 never-worse regressions: exact `head`/`tail` windows (`1,785 B → 1,742 B`),
+    concise clean `cargo clippy` (`74 B → 30 B`), `cargo check` (`74 B → 16 B`), `cargo test`
+    pass (`66 B → 40 B`), and `go build`/`go test` failing (`107 B → 106 B`, `226 B → 216 B`).
+  - Hoisted shared search root in `find` (`843 B → 794 B`), tightened `git diff` header, and
+    enabled safe rewrite of read-only listing/search producers (`rg`, `grep`, `find`, `ls`)
+    piped to pure line-windowing sinks (`head`, `tail`, `cat`), cutting `rg ... | head` by 42%.
+- **Clippy ratchet:** warning count unchanged at **134** (updated line-shifted baseline hash
+  `a95431601eed47798b5b566636c2fb814873b49d4d641b16fdd87dbf2f11665d`).
 
 ### 0.13.0 upstream v1.4.0 sync delta (fork-core `1.4.0-fork.1`)
 

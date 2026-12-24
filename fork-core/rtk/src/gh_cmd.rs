@@ -14,7 +14,11 @@ use std::process::Command;
 pub fn run(subcommand: &str, args: &[String], verbose: u8, ultra_compact: bool) -> Result<()> {
     // 0.11.0 (upstream PR #1661): `--help`/`-h` is gh's own text. `pr comment --help`
     // answered "ok commented" and `pr create --help` stitched "ok created" onto it.
-    if args.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") {
+    if args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
         return run_passthrough("gh", subcommand, args);
     }
     // `--json` selects the caller's own field set, so no per-subcommand summary
@@ -1245,7 +1249,8 @@ mod tests {
     use super::*;
 
     // 0.11.0 (US-003): gh's non-TTY row shape — name, bucket, elapsed, link, description.
-    const CHECKS_FAILING: &str = "build\tpass\t1m2s\thttps://github.com/o/r/actions/runs/1/job/1\t\n\
+    const CHECKS_FAILING: &str =
+        "build\tpass\t1m2s\thttps://github.com/o/r/actions/runs/1/job/1\t\n\
 fail-fast-lint\tpass\t20s\thttps://github.com/o/r/actions/runs/1/job/2\t\n\
 test (ubuntu)\tfail\t3m1s\thttps://github.com/o/r/actions/runs/1/job/3\t\n\
 deploy\tskipping\t0\thttps://github.com/o/r/actions/runs/1/job/4\t\n\

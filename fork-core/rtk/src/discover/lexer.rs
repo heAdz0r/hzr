@@ -28,6 +28,11 @@ pub struct ShellCommandPayload {
 }
 
 impl ShellCommandPayload {
+    /// Возвращает символ кавычки вокруг аргумента `-c`, если скрипт был взят в кавычки.
+    pub fn quote(&self) -> Option<char> {
+        self.quote
+    }
+
     pub fn replace_in(&self, invocation: &str, rewritten: &str) -> String {
         let replacement = match self.quote {
             Some(quote) => format!("{quote}{rewritten}{quote}"),

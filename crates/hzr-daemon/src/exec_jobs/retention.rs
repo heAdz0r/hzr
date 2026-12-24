@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use super::{
-    ExecJobState, ExecJobs, JobRecord, MAX_RECORD_BYTES, MAX_RECORDS, MAX_STORE_BYTES, UsageCache,
-    dir_stamp,
+    DirStamp, ExecJobState, ExecJobs, JobRecord, MAX_RECORD_BYTES, MAX_RECORDS, MAX_STORE_BYTES,
+    UsageCache, dir_stamp,
 };
 use crate::approval::ApprovalStore;
 use crate::error::ApiError;
@@ -41,6 +41,16 @@ impl UsageCache {
 /// могла попасть в тот же тик ФС без изменения `mtime`/`ctime`, поэтому кэшу доверять нельзя.
 const RACY_FS_WINDOW: Duration = Duration::from_millis(50);
 
+/// Проверяет, что `mtime` каталога вышел за пределы окна `RACY_FS_WINDOW`,
+/// поэтому кэшированный `DirStamp` не может скрывать внешнюю правку в том же тике ФС.
+pub(super) fn stamp_not_racily_clean(stamp: Option<DirStamp>) -> bool {
+    stamp.is_some_and(|value| {
+        SystemTime::now()
+            .duration_since(value.modified())
+            .is_ok_and(|age| age >= RACY_FS_WINDOW)
+    })
+}
+
 impl ExecJobs {
     /// Инициализирует или обновляет кэш объёма диска однократным проходом по каталогу.
     pub(super) fn refresh_usage_cache(&self) -> io::Result<()> {
@@ -53,29 +63,13 @@ impl ExecJobs {
         Ok(())
     }
 
-    /// Учитывает размер каталога сброшенного вывода `<id>.output` за O(1) после завершения задачи.
+    /// Сбрасывает кэш объёма диска при появлении каталога сброшенного вывода `<id>.output`,
+    /// исключая двойной учёт байтов и благословение внешнего `dir_stamp`.
     pub(super) fn note_output_directory(&self, id: &str) {
         let output_dir = self.directory.join(format!("{id}.output"));
-        let Ok(metadata) = fs::symlink_metadata(&output_dir) else {
-            return;
-        };
-        if !metadata.file_type().is_dir() {
-            return;
-        }
-        let mut output_bytes = 0_u64;
-        if let Ok(entries) = fs::read_dir(&output_dir) {
-            for entry in entries.flatten() {
-                if let Ok(child_meta) = fs::symlink_metadata(entry.path()) {
-                    if child_meta.file_type().is_file() {
-                        output_bytes = output_bytes.saturating_add(child_meta.len());
-                    }
-                }
-            }
-        }
-        let mut cache = self.lock_cache();
-        if cache.valid {
-            cache.bytes = cache.bytes.saturating_add(output_bytes);
-            cache.dir_stamp = dir_stamp(&self.directory);
+        if fs::symlink_metadata(&output_dir).is_ok() {
+            let mut cache = self.lock_cache();
+            cache.valid = false;
         }
     }
 
@@ -122,11 +116,7 @@ impl ExecJobs {
         let reserved = (active_count as u64 + 1).saturating_mul(MAX_RECORD_BYTES);
         let mut cache = self.lock_cache();
         let current_stamp = dir_stamp(&self.directory);
-        let not_racily_clean = current_stamp.is_some_and(|stamp| {
-            SystemTime::now()
-                .duration_since(stamp.modified())
-                .is_ok_and(|age| age >= RACY_FS_WINDOW)
-        });
+        let not_racily_clean = stamp_not_racily_clean(current_stamp);
         // Быстрый путь O(1): каталог не менялся извне, прошёл окно racily-clean и квота свободна.
         if cache.valid
             && not_racily_clean

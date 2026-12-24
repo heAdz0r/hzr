@@ -713,18 +713,28 @@ fn price_last_session(
         },
     )
     .ok()
-    .map(|estimate| DashboardRawPublicEstimate {
-        currency: estimate.currency,
-        savings_microunits: estimate.savings_microunits,
-        avoided_input_tokens_estimated: estimate.avoided_input_tokens_estimated,
-        pricing_basis: estimate.pricing_basis,
-        catalog_identity: estimate.price_table_identity,
-        entry_version: estimate.entry_version,
-        preliminary: estimate.preliminary,
-        disclaimer: estimate.disclaimer,
-        delivery_qualifier: Some(
-            "Priced on host-capped output (what the host could show the model); host delivery itself is unconfirmed.".into(),
-        ),
+    .map(|estimate| {
+        let base_qualifier = "Priced on host-capped output (what the host could show the model); host delivery itself is unconfirmed.";
+        // Если справочный каталог устарел по max_age_days, явно предупреждаем оператора.
+        let delivery_qualifier = if estimate.stale {
+            format!(
+                "{base_qualifier} Pricing catalog is stale (retrieved {}); run `hzr billing update` to refresh.",
+                estimate.retrieved_at
+            )
+        } else {
+            base_qualifier.to_owned()
+        };
+        DashboardRawPublicEstimate {
+            currency: estimate.currency,
+            savings_microunits: estimate.savings_microunits,
+            avoided_input_tokens_estimated: estimate.avoided_input_tokens_estimated,
+            pricing_basis: estimate.pricing_basis,
+            catalog_identity: estimate.price_table_identity,
+            entry_version: estimate.entry_version,
+            preliminary: estimate.preliminary,
+            disclaimer: estimate.disclaimer,
+            delivery_qualifier: Some(delivery_qualifier),
+        }
     });
     session
 }
@@ -848,6 +858,19 @@ fn dashboard_session_roi(
         },
     ) {
         Ok(estimate) => {
+            // Если справочный каталог устарел по max_age_days, добавляем заметку в delivery_qualifier
+            // без нарушения существующего JSON-контракта.
+            let delivery_qualifier = match (delivery_qualifier, estimate.stale) {
+                (Some(qualifier), true) => Some(format!(
+                    "{qualifier} Pricing catalog is stale (retrieved {}); run `hzr billing update` to refresh.",
+                    estimate.retrieved_at
+                )),
+                (None, true) => Some(format!(
+                    "Pricing catalog is stale (retrieved {}); run `hzr billing update` to refresh.",
+                    estimate.retrieved_at
+                )),
+                (qualifier, false) => qualifier,
+            };
             response.raw_public_estimate = Some(DashboardRawPublicEstimate {
                 currency: estimate.currency,
                 savings_microunits: estimate.savings_microunits,
@@ -1903,6 +1926,35 @@ pub async fn clear_failed_watchers(
     }
     Ok(Json(hzr_protocol::ClearFailedWatchersApiResponse {
         cleared,
+    }))
+}
+
+/// Ответ аутентифицированного эндпоинта `POST /v1/ledger/compact`.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LedgerCompactResponse {
+    pub compacted: bool,
+    pub reclaimed_bytes: u64,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub migrated_rows: u64,
+}
+
+/// Безопасно компактирует SQLite-леджер (`VACUUM` + WAL checkpoint) через `LedgerWriter`,
+/// чтобы `hzr doctor --fix` мог освобождать место при работающем демоне без `SQLITE_BUSY`.
+pub async fn ledger_compact(
+    State(state): State<AppState>,
+) -> Result<Json<LedgerCompactResponse>, ApiError> {
+    let report = state
+        .ledger
+        .compact()
+        .await
+        .map_err(|error| ApiError::internal(format!("ledger compaction failed: {error}")))?;
+    Ok(Json(LedgerCompactResponse {
+        compacted: true,
+        reclaimed_bytes: report.before_bytes.saturating_sub(report.after_bytes),
+        before_bytes: report.before_bytes,
+        after_bytes: report.after_bytes,
+        migrated_rows: report.migrated_rows,
     }))
 }
 

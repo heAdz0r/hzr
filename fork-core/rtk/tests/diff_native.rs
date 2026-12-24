@@ -8,7 +8,11 @@ use std::process::{Command, Output};
 use tempfile::tempdir;
 
 fn native(dir: &Path, args: &[&str]) -> Output {
-    Command::new("diff").args(args).current_dir(dir).output().expect("run diff")
+    Command::new("diff")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run diff")
 }
 
 fn rtk(dir: &Path, args: &[&str]) -> Output {
@@ -71,7 +75,9 @@ fn large_diffs_are_bounded_with_the_exact_recovery_command() {
     assert_eq!(got.status.code(), Some(1));
     assert!(got.stdout.len() < want.stdout.len());
     let text = String::from_utf8_lossy(&got.stdout);
-    assert!(want.stdout.starts_with(text.lines().next().unwrap().as_bytes()));
+    assert!(want
+        .stdout
+        .starts_with(text.lines().next().unwrap().as_bytes()));
     let notice = text.lines().last().unwrap();
     assert!(notice.contains("line(s) omitted"), "{notice}");
     assert!(notice.contains("hzr exec run 'diff old new'"), "{notice}");

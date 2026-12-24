@@ -881,14 +881,15 @@ pub async fn reconcile_fleet_contracts(
                 continue;
             }
         };
-        let is_claude_scratch = registration
-            .root
-            .to_string_lossy()
-            .contains("/Claude/scratch-workspaces/");
-        if is_claude_scratch {
-            // 0.13.0: временные scratch-каталоги Claude Desktop исключаются из fleet tracking.
+        // 0.13.1: используем единый предикат `hzr_index::is_ephemeral_temp_path`, но сохраняем
+        // существующие тестовые воркспейсы, когда сам `config.data_dir` лежит во временном каталоге
+        // (за исключением явных scratch-каталогов Claude).
+        let data_dir_is_temp = hzr_index::is_ephemeral_temp_path(&config.data_dir);
+        let is_ephemeral_fleet_root = hzr_index::is_ephemeral_temp_path(&registration.root)
+            && (!data_dir_is_temp || is_claude_scratch_components(&registration.root));
+        if is_ephemeral_fleet_root {
             let reason = format!(
-                "ephemeral Claude scratch workspace {} is excluded from fleet tracking",
+                "ephemeral temporary workspace {} is excluded from fleet tracking",
                 registration.root.display()
             );
             prune_registration(config, registration, reason, None, dry_run, &mut report);
@@ -1146,6 +1147,21 @@ fn reconcile_vacated_registration(
     );
     let link = registration.root.join(".grepai");
     prune_registration(config, registration, reason, Some(&link), dry_run, report);
+}
+
+/// Проверяет, содержит ли путь последовательные компоненты `Claude/scratch-workspaces`
+/// без привязки к платформенному разделителю пути.
+fn is_claude_scratch_components(path: &Path) -> bool {
+    let normals: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    normals
+        .windows(2)
+        .any(|window| window[0] == "Claude" && window[1] == "scratch-workspaces")
 }
 
 fn reconcile_stale_registration(
@@ -5252,6 +5268,42 @@ justification = "This repository measures upstream RTK as the explicit benchmark
             fs::read_to_string(outside_codex.join("config.toml")).expect("outside Codex unchanged"),
             "outside_codex = true\n"
         );
+    }
+
+    #[tokio::test]
+    async fn fleet_reconcile_prunes_claude_scratch_workspace_via_ephemeral_predicate() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let scratch = fixture.path().join("Claude/scratch-workspaces/session-1");
+        fs::create_dir_all(&scratch).expect("scratch workspace");
+        let config = Config {
+            data_dir: fixture.path().canonicalize().expect("fixture").join("data"),
+            ..Config::default()
+        };
+        let discovered = Workspace::discover_managed(
+            &scratch,
+            Path::new("git"),
+            &config.data_dir,
+            Deadlines::default().version,
+        )
+        .await
+        .expect("scratch discovery");
+        discovered.register().expect("scratch registration");
+        let contract = fixture.path().join("current/share/hzr/HZR.md");
+        fs::create_dir_all(contract.parent().expect("contract parent")).expect("bundle layout");
+        fs::write(&contract, "contract").expect("contract fixture");
+        let binary = fixture.path().join("bin/hzr");
+        fs::create_dir_all(binary.parent().expect("binary parent")).expect("binary layout");
+        fs::write(&binary, "binary").expect("binary fixture");
+
+        let report = reconcile_fleet_contracts(&config, &contract, &binary, false, false).await;
+        assert!(
+            report.workspace_errors.is_empty(),
+            "{:?}",
+            report.workspace_errors
+        );
+        assert_eq!(report.workspaces_scanned, 0);
+        assert_eq!(report.stale_registrations.len(), 1);
+        assert_eq!(report.stale_registrations[0].state, "pruned");
     }
 
     #[tokio::test]

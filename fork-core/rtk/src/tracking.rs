@@ -1853,12 +1853,15 @@ impl TimedExecution {
     }
 }
 
-/// Возвращает `true` только для классов уклонения, означающих реальный отказ от фильтрации.
+/// Возвращает `true` для классов уклонения, означающих реальный отказ или обход фильтрации.
 fn evasion_forces_bypass(evasion: Option<&EvasionAttribution>) -> bool {
     evasion.is_some_and(|ev| {
         matches!(
             ev.class,
-            hzr_engine_contract::EvasionClass::E7FidelityHatch
+            hzr_engine_contract::EvasionClass::E3InterpreterRead
+                | hzr_engine_contract::EvasionClass::E6NestedUnboundedReader
+                | hzr_engine_contract::EvasionClass::E7FidelityHatch
+                | hzr_engine_contract::EvasionClass::E9DiagnosticBypass
                 | hzr_engine_contract::EvasionClass::E10CapabilityGap
                 | hzr_engine_contract::EvasionClass::E11PrivilegedPrefix
         )
@@ -2420,7 +2423,10 @@ mod tests {
 
         // Реальные bypass-классы обязаны форсировать Bypassed.
         for bypass_class in [
+            hzr_engine_contract::EvasionClass::E3InterpreterRead,
+            hzr_engine_contract::EvasionClass::E6NestedUnboundedReader,
             hzr_engine_contract::EvasionClass::E7FidelityHatch,
+            hzr_engine_contract::EvasionClass::E9DiagnosticBypass,
             hzr_engine_contract::EvasionClass::E10CapabilityGap,
             hzr_engine_contract::EvasionClass::E11PrivilegedPrefix,
         ] {

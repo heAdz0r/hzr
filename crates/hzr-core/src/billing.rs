@@ -458,7 +458,8 @@ fn merge_override_file(base: PricingCatalog, path: &Path) -> Result<PricingCatal
     merge_catalog_layer(base, override_catalog, &bytes)
 }
 
-/// Накладывает слой каталога поверх базового, заменяя только пересекающиеся по датам записи с тем же ключом модели.
+/// Накладывает слой каталога поверх базового, заменяя пересекающиеся по датам записи
+/// с тем же ключом модели и корректно обрабатывая повышение алиаса до канонического имени.
 fn merge_catalog_layer(
     mut base: PricingCatalog,
     overlay: PricingCatalog,
@@ -466,25 +467,65 @@ fn merge_catalog_layer(
 ) -> Result<PricingCatalog, BillingError> {
     let mut entries = base.entries;
     for overlay_entry in overlay.entries {
-        let overlay_key = entry_identity_key(&overlay_entry);
         let overlay_window = entry_date_window(&overlay_entry);
-        entries.retain(|existing| {
-            if entry_identity_key(existing) != overlay_key {
-                return true;
+        let mut retained = Vec::with_capacity(entries.len() + 1);
+        for mut existing in entries {
+            let same_scope = existing.harness == overlay_entry.harness
+                && existing.provider == overlay_entry.provider
+                && existing.method == overlay_entry.method;
+            let overlaps = same_scope
+                && match (entry_date_window(&existing), overlay_window) {
+                    (Some((s1, e1)), Some((s2, e2))) => windows_overlap(s1, e1, s2, e2),
+                    _ => true,
+                };
+            if !overlaps {
+                retained.push(existing);
+                continue;
             }
-            match (entry_date_window(existing), overlay_window) {
-                (Some((s1, e1)), Some((s2, e2))) => !windows_overlap(s1, e1, s2, e2),
-                _ => false,
+            // Прямое переопределение канонической модели.
+            if existing.model.eq_ignore_ascii_case(&overlay_entry.model) {
+                continue;
             }
-        });
-        entries.push(overlay_entry);
+            // Слой повысил существующий алиас базовой записи до канонического имени модели.
+            let promoted_alias = existing
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&overlay_entry.model));
+            if promoted_alias {
+                // Если слой одновременно перенёс прежнее каноническое имя в свои алиасы,
+                // заменяем базовую запись целиком; иначе снимаем повышенный алиас с базовой.
+                let demoted_canonical = overlay_entry
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(&existing.model));
+                if demoted_canonical {
+                    continue;
+                }
+                existing.aliases.retain(|alias| {
+                    !alias.eq_ignore_ascii_case(&overlay_entry.model)
+                        && !overlay_entry
+                            .aliases
+                            .iter()
+                            .any(|overlay_alias| alias.eq_ignore_ascii_case(overlay_alias))
+                });
+            }
+            retained.push(existing);
+        }
+        retained.push(overlay_entry);
+        entries = retained;
     }
     let overlay_sha256 = hex::encode(Sha256::digest(overlay_bytes));
     base.identity = format!(
         "{}+{}@sha256:{}",
         base.identity, overlay.identity, overlay_sha256
     );
-    base.retrieved_at = base.retrieved_at.max(overlay.retrieved_at);
+    // Сравниваем даты извлечения численно через `date_to_unix_days`, а не лексикографически.
+    if date_to_unix_days(&overlay.retrieved_at)
+        .zip(date_to_unix_days(&base.retrieved_at))
+        .is_some_and(|(overlay_days, base_days)| overlay_days > base_days)
+    {
+        base.retrieved_at = overlay.retrieved_at;
+    }
     if overlay.max_age_days.is_some() {
         base.max_age_days = overlay.max_age_days;
     }
@@ -1097,11 +1138,21 @@ fn current_unix_days() -> i64 {
 }
 
 fn date_to_unix_days(value: &str) -> Option<i64> {
-    let mut parts = value.split('-');
-    let year = parts.next()?.parse::<i64>().ok()?;
-    let month = parts.next()?.parse::<i64>().ok()?;
-    let day = parts.next()?.parse::<i64>().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) {
+    // Строго требуем формат `YYYY-MM-DD`: ровно 10 ASCII-байт с дефисами на позициях 4 и 7.
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let year = value[..4].parse::<i64>().ok()?;
+    let month = value[5..7].parse::<i64>().ok()?;
+    let day = value[8..10].parse::<i64>().ok()?;
+    if !(1..=12).contains(&month) {
         return None;
     }
     let leap_year =
@@ -1129,15 +1180,6 @@ fn valid_identifier(value: &str, max: usize) -> bool {
         && value.len() <= max
         && value.is_ascii()
         && !value.chars().any(char::is_control)
-}
-
-fn entry_identity_key(entry: &PricingEntry) -> (String, String, String, String) {
-    (
-        entry.harness.clone(),
-        entry.provider.clone(),
-        entry.model.to_ascii_lowercase(),
-        entry.method.clone(),
-    )
 }
 
 #[cfg(test)]
@@ -2355,5 +2397,146 @@ mod tests {
         std::fs::write(&local_path, "{corrupt json").expect("write corrupt");
         let fallback = PricingCatalog::load_layered(&data_dir, None).expect("fallback builtin");
         assert_eq!(fallback.identity, BUILTIN_PRICING_CATALOG_IDENTITY);
+    }
+
+    // `data/pricing/latest.json` обязан совпадать байт-в-байт со встроенным каталогом цен.
+    #[test]
+    fn latest_pricing_catalog_matches_builtin_byte_for_byte() {
+        let builtin_bytes =
+            include_bytes!("../../../data/pricing/public-api-pricing-2026-12-24-v1.json");
+        let latest_bytes = include_bytes!("../../../data/pricing/latest.json");
+        assert_eq!(
+            latest_bytes.as_slice(),
+            builtin_bytes.as_slice(),
+            "data/pricing/latest.json must match the embedded pricing catalog byte-for-byte"
+        );
+    }
+
+    // `date_to_unix_days` принимает только строгий формат `YYYY-MM-DD`.
+    #[test]
+    fn date_to_unix_days_enforces_strict_iso_format() {
+        assert!(date_to_unix_days("2026-12-24").is_some());
+        assert!(date_to_unix_days("2024-02-29").is_some());
+        assert!(date_to_unix_days("2026-02-29").is_none());
+        for malformed in [
+            "2026-1-5",
+            "2026-01-5",
+            "2026-1-05",
+            "+2026-01-05",
+            "2026-+1-05",
+            "2026-01-+5",
+            "20260-01-05",
+            "2026/01/05",
+            " 2026-01-05",
+            "2026-01-05 ",
+        ] {
+            assert!(
+                date_to_unix_days(malformed).is_none(),
+                "must reject non-strict date {malformed:?}"
+            );
+        }
+    }
+
+    // Наложение слоя корректно сравнивает `retrieved_at` как даты и позволяет повысить
+    // существующий алиас до канонического имени модели без отказа `validate_catalog`.
+    #[test]
+    fn merge_catalog_layer_handles_alias_promotion_and_numeric_retrieved_at() {
+        let directory = tempfile::tempdir().expect("temp directory");
+        let builtin = builtin_pricing_catalog().expect("builtin");
+
+        // 1. Повышение алиаса `gpt-5.6` до отдельной канонической модели (без конфликта с `gpt-5.6-sol`).
+        let mut promoted = builtin.entries[0].clone();
+        promoted.version = "openai-gpt-5.6-promoted-2026-12-25".into();
+        promoted.model = "GPT-5.6".into();
+        promoted.aliases = vec![];
+        promoted.rates.input_microunits_per_million = Some(4_200_000);
+        let promoted_catalog = PricingCatalog {
+            schema_version: PRICING_CATALOG_SCHEMA_VERSION,
+            identity: "alias-promotion-v1".into(),
+            retrieved_at: "2026-12-25".into(),
+            max_age_days: Some(90),
+            entries: vec![promoted],
+        };
+        let promoted_path = directory.path().join("promoted.json");
+        std::fs::write(
+            &promoted_path,
+            serde_json::to_vec(&promoted_catalog).expect("json"),
+        )
+        .expect("write promoted");
+
+        let merged = load_pricing_catalog(Some(&promoted_path)).expect("alias promotion merges");
+        assert_eq!(merged.retrieved_at, "2026-12-25");
+        let promoted_price = price_avoided_input_tokens(
+            &merged,
+            RawPublicEstimateRequest {
+                harness: "codex",
+                provider: "openai",
+                model: "gpt-5.6",
+                method: "standard_short_context_lte_272k",
+                request_input_tokens: Some(100_000),
+                basis: "input",
+                avoided_tokens: 1_000_000,
+            },
+        )
+        .expect("promoted canonical model prices");
+        assert_eq!(promoted_price.savings_microunits, 4_200_000);
+        // Исходная каноническая модель `gpt-5.6-sol` остаётся доступной.
+        let base_price = price_avoided_input_tokens(
+            &merged,
+            RawPublicEstimateRequest {
+                harness: "codex",
+                provider: "openai",
+                model: "gpt-5.6-sol",
+                method: "standard_short_context_lte_272k",
+                request_input_tokens: Some(100_000),
+                basis: "input",
+                avoided_tokens: 1_000_000,
+            },
+        )
+        .expect("original canonical model remains valid");
+        assert_eq!(base_price.savings_microunits, 5_000_000);
+
+        // 2. Повышение алиаса с переносом старого канонического имени в алиасы (переименование).
+        let mut renamed = builtin.entries[0].clone();
+        renamed.version = "openai-gpt-5.6-renamed-2026-12-26".into();
+        renamed.model = "gpt-5.6".into();
+        renamed.aliases = vec!["gpt-5.6-sol".into()];
+        renamed.rates.input_microunits_per_million = Some(3_900_000);
+        let renamed_catalog = PricingCatalog {
+            schema_version: PRICING_CATALOG_SCHEMA_VERSION,
+            identity: "alias-swap-v1".into(),
+            retrieved_at: "2026-12-20".into(),
+            max_age_days: Some(90),
+            entries: vec![renamed],
+        };
+        let renamed_path = directory.path().join("renamed.json");
+        std::fs::write(
+            &renamed_path,
+            serde_json::to_vec(&renamed_catalog).expect("json"),
+        )
+        .expect("write renamed");
+
+        let merged_swap = load_pricing_catalog(Some(&renamed_path)).expect("alias swap merges");
+        // Более ранняя дата слоя не должна перезаписывать более свежую дату базового каталога.
+        assert_eq!(merged_swap.retrieved_at, builtin.retrieved_at);
+        for name in ["gpt-5.6", "gpt-5.6-sol"] {
+            assert_eq!(
+                price_avoided_input_tokens(
+                    &merged_swap,
+                    RawPublicEstimateRequest {
+                        harness: "codex",
+                        provider: "openai",
+                        model: name,
+                        method: "standard_short_context_lte_272k",
+                        request_input_tokens: Some(100_000),
+                        basis: "input",
+                        avoided_tokens: 1_000_000,
+                    },
+                )
+                .expect("swapped name prices")
+                .savings_microunits,
+                3_900_000
+            );
+        }
     }
 }

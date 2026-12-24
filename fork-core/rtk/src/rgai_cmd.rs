@@ -409,8 +409,15 @@ pub fn run(query: &str, options: RgaiOptions<'_>) -> Result<()> {
     }
 
     // Инвариант never_worse (US-004): на малых выборках форматированный заголовок `🧠/📄`
-    // бывает больше сырого `path:line:text`. В этом случае выдаём компактный `path:line:text`.
-    let plain = build_plain_hits(&outcome.hits, effective_max);
+    // бывает больше сырого `path:line:text`. В этом случае выдаём компактный `path:line:text`,
+    // сохраняя строку переполнения `... (+N more files)`, если хиты были усечены.
+    let mut plain = build_plain_hits(&outcome.hits, effective_max);
+    if outcome.hits.len() > effective_max {
+        plain.push_str(&format!(
+            "... (+{} more files)\n",
+            outcome.hits.len() - effective_max
+        ));
+    }
     let delivered = if crate::guard::estimate_body_tokens(&rendered)
         > crate::guard::estimate_body_tokens(&outcome.raw_output)
         && crate::guard::estimate_body_tokens(&plain)

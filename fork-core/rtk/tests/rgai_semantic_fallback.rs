@@ -55,10 +55,19 @@ fn unparseable_grepai_output_falls_back_to_exact_search() {
     let stdout = String::from_utf8_lossy(&output.stdout); // 0.11.2
     let stderr = String::from_utf8_lossy(&output.stderr); // 0.11.2
     assert!(output.status.success(), "{stderr}"); // 0.11.2
-    assert!(!stdout.contains("parse_error"), "answered with a parse error:\n{stdout}"); // 0.11.2
-    assert!(stdout.contains("lib.rs"), "exact fallback found nothing:\n{stdout}"); // 0.11.2
+    assert!(
+        !stdout.contains("parse_error"),
+        "answered with a parse error:\n{stdout}"
+    ); // 0.11.2
+    assert!(
+        stdout.contains("lib.rs"),
+        "exact fallback found nothing:\n{stdout}"
+    ); // 0.11.2
     assert_eq!(
-        stderr.lines().filter(|line| line.contains("semantic search unavailable")).count(),
+        stderr
+            .lines()
+            .filter(|line| line.contains("semantic search unavailable"))
+            .count(),
         1,
         "{stderr}"
     ); // 0.11.2
@@ -70,6 +79,9 @@ fn failing_grepai_exit_falls_back_to_exact_search_with_a_notice() {
     let stdout = String::from_utf8_lossy(&output.stdout); // 0.11.2
     let stderr = String::from_utf8_lossy(&output.stderr); // 0.11.2
     assert!(output.status.success(), "{stderr}"); // 0.11.2
-    assert!(stdout.contains("lib.rs"), "exact fallback found nothing:\n{stdout}"); // 0.11.2
+    assert!(
+        stdout.contains("lib.rs"),
+        "exact fallback found nothing:\n{stdout}"
+    ); // 0.11.2
     assert!(stderr.contains("semantic search unavailable"), "{stderr}"); // 0.11.2
 }

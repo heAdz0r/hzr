@@ -60,7 +60,11 @@ pub(crate) fn parse_major_version(version_output: &str) -> u32 {
         if !version.contains('.') {
             continue;
         }
-        if let Some(major) = version.split('.').next().and_then(|s| s.parse::<u32>().ok()) {
+        if let Some(major) = version
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
             return major;
         }
     }
@@ -68,7 +72,10 @@ pub(crate) fn parse_major_version(version_output: &str) -> u32 {
 }
 
 fn detect_major_version() -> u32 {
-    match Command::new("golangci-lint").arg("--version").output_relayed() {
+    match Command::new("golangci-lint")
+        .arg("--version")
+        .output_relayed()
+    {
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let text = if stdout.trim().is_empty() {
@@ -309,12 +316,20 @@ mod tests {
     // 0.10.0: version detection, run splitting and the parse fallback
     #[test]
     fn parses_v1_and_v2_versions_with_or_without_prefix() {
-        assert_eq!(parse_major_version("golangci-lint has version 1.59.1 built with go1.22"), 1);
         assert_eq!(
-            parse_major_version("golangci-lint has version 2.8.0 built with go1.25.5 from e2e40021"),
+            parse_major_version("golangci-lint has version 1.59.1 built with go1.22"),
+            1
+        );
+        assert_eq!(
+            parse_major_version(
+                "golangci-lint has version 2.8.0 built with go1.25.5 from e2e40021"
+            ),
             2
         );
-        assert_eq!(parse_major_version("golangci-lint has version v2.13.2 built"), 2);
+        assert_eq!(
+            parse_major_version("golangci-lint has version v2.13.2 built"),
+            2
+        );
         assert_eq!(parse_major_version(""), 1);
     }
 
@@ -337,13 +352,19 @@ mod tests {
     fn multiline_typecheck_text_keeps_the_diagnosis() {
         let report = r#"{"Issues":[{"FromLinter":"typecheck","Text":": # redmod/c\nc/c.go:4:9: cannot use \"x\" as int value","Pos":{"Filename":"c/c.go","Line":1,"Column":0}}]}"#;
         let summary = filter_golangci_json(report).expect("report");
-        assert!(summary.contains("typecheck: c/c.go:4:9: cannot use"), "{summary}");
+        assert!(
+            summary.contains("typecheck: c/c.go:4:9: cannot use"),
+            "{summary}"
+        );
         assert!(!summary.contains("# redmod/c"), "{summary}");
     }
 
     #[test]
     fn unparsable_report_is_not_replaced_by_a_parse_error() {
         assert_eq!(filter_golangci_json(""), None);
-        assert_eq!(filter_golangci_json("level=error msg=\"unknown flag\""), None);
+        assert_eq!(
+            filter_golangci_json("level=error msg=\"unknown flag\""),
+            None
+        );
     }
 }

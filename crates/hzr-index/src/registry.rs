@@ -404,7 +404,8 @@ fn acquire_registration_lock(parent: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // `O_NOFOLLOW` закрывает окно TOCTOU между `symlink_metadata` и `open`.
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let lock = options.open(&lock_path).map_err(|source| IndexError::Io {
         operation: "open workspace registration lock",
@@ -572,5 +573,17 @@ mod tests {
         let snapshot = registered_workspaces(&data_root);
         assert!(snapshot.warnings.is_empty());
         assert_eq!(snapshot.registrations.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_lock_refuses_symlinked_lock_file() {
+        let directory = tempdir().expect("temporary directory");
+        let target = directory.path().join("victim.txt");
+        fs::write(&target, b"do not lock").expect("victim file");
+        let lock_path = directory.path().join(super::REGISTRATION_LOCK_FILE);
+        std::os::unix::fs::symlink(&target, &lock_path).expect("symlink lock");
+
+        assert!(super::acquire_registration_lock(directory.path()).is_err());
     }
 }

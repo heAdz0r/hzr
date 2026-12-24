@@ -338,7 +338,11 @@ fn strip_inline_flags(pattern: &str) -> &str {
     let mut rest = pattern;
     while let Some(after) = rest.strip_prefix("(?") {
         match after.find(')') {
-            Some(end) if after[..end].bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') => {
+            Some(end)
+                if after[..end]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'-') =>
+            {
                 rest = &after[end + 1..];
             }
             _ => break,
@@ -849,7 +853,12 @@ mod tests {
     // 0.11.0 (US-012): anchoring gate.
     #[test]
     fn match_command_must_anchor_every_branch() {
-        for ok in ["^liquibase(?:\\s|$)", "(?i)^pnpm\\b|^npm\\b", "^(a|b)\\s", "^x[|]y"] {
+        for ok in [
+            "^liquibase(?:\\s|$)",
+            "(?i)^pnpm\\b|^npm\\b",
+            "^(a|b)\\s",
+            "^x[|]y",
+        ] {
             assert!(is_fully_anchored(ok), "{ok}");
         }
         for bad in ["liquibase", "^pnpm|npm", "(?i)ssh", "^a|(b)"] {

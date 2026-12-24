@@ -42,7 +42,9 @@ pub fn run(args: &[String], verbose: u8) -> Result<i32> {
     let (shown, omitted) = bound_output(&output.stdout);
     {
         let mut stdout = std::io::stdout().lock();
-        stdout.write_all(shown).context("Failed to write diff output")?;
+        stdout
+            .write_all(shown)
+            .context("Failed to write diff output")?;
         if omitted > 0 {
             if !shown.ends_with(b"\n") {
                 stdout.write_all(b"\n")?;
@@ -158,14 +160,21 @@ mod tests {
 
     #[test]
     fn small_outputs_pass_through_byte_exact() {
-        for bytes in [&b""[..], b"2c2\n< a\r\n---\n> b\r\n", b"\\ No newline", b"caf\xe9\n"] {
+        for bytes in [
+            &b""[..],
+            b"2c2\n< a\r\n---\n> b\r\n",
+            b"\\ No newline",
+            b"caf\xe9\n",
+        ] {
             assert_eq!(bound_output(bytes), (bytes, 0), "{bytes:?}");
         }
     }
 
     #[test]
     fn long_outputs_keep_whole_leading_lines_and_count_the_rest() {
-        let bytes: Vec<u8> = (0..450).flat_map(|i| format!("> {i}\n").into_bytes()).collect();
+        let bytes: Vec<u8> = (0..450)
+            .flat_map(|i| format!("> {i}\n").into_bytes())
+            .collect();
         let (shown, omitted) = bound_output(&bytes);
         assert_eq!(shown.iter().filter(|b| **b == b'\n').count(), MAX_LINES);
         assert_eq!(omitted, 450 - MAX_LINES);
@@ -185,6 +194,9 @@ mod tests {
     fn recovery_names_the_exact_command() {
         let notice = recovery_notice(3, "diff -u 'a b' c");
         assert!(notice.contains("3 line(s) omitted"));
-        assert!(notice.contains("hzr exec run 'diff -u '\\''a b'\\'' c'"), "{notice}");
+        assert!(
+            notice.contains("hzr exec run 'diff -u '\\''a b'\\'' c'"),
+            "{notice}"
+        );
     }
 }

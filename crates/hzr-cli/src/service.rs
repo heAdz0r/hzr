@@ -1,14 +1,23 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use directories::BaseDirs;
 use serde::Serialize;
 
-use crate::adoption::atomic_write;
+use crate::adoption::atomic_write_with_mode;
 use crate::cli::ServiceCommand;
 
 const LABEL: &str = "dev.headz0r.hzr.hzrd";
+/// Интервал опроса `launchctl print` после `bootout` до полного завершения старого процесса.
+const BOOTOUT_POLL_INTERVAL: Duration = Duration::from_millis(75);
+/// Максимальное число опросов после `bootout` (~10 секунд суммарно).
+const BOOTOUT_MAX_POLLS: usize = 134;
+/// Задержки повторов `launchctl bootstrap` при временной ошибке I/O (exit 5).
+const BOOTSTRAP_RETRY_BACKOFF_MS: [u64; 5] = [150, 300, 500, 800, 1200];
+/// Права доступа для файлов описаний LaunchAgent и пользовательского unit systemd.
+const SERVICE_DEFINITION_MODE: u32 = 0o644;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -50,12 +59,10 @@ pub fn ensure_running_if_installed() -> Result<Option<ServiceReport>> {
         return Ok(None);
     }
     let status = execute(ServiceCommand::Status)?;
-    if cfg!(target_os = "macos") {
-        let base = BaseDirs::new().context("cannot determine the user home directory")?;
-        let expected = launchd_definition(base.home_dir(), &service_binary()?)?;
-        if std::fs::read(&status.definition).ok().as_deref() != Some(expected.as_bytes()) {
-            return execute(ServiceCommand::Install).map(Some);
-        }
+    let base = BaseDirs::new().context("cannot determine the user home directory")?;
+    let binary = service_binary()?;
+    if service_needs_reinstall(base.home_dir(), &binary, &status.definition)? {
+        return execute(ServiceCommand::Install).map(Some);
     }
     if status.active {
         return Ok(Some(status));
@@ -66,6 +73,73 @@ pub fn ensure_running_if_installed() -> Result<Option<ServiceReport>> {
         ServiceCommand::Install
     };
     execute(action).map(Some)
+}
+
+/// Возвращает путь к локальной копии бинарника демона (`service/hzrd`) на macOS,
+/// если текущий запуск относится к версионированной установке HZR.
+pub fn owned_runtime_binary_path() -> Result<Option<PathBuf>> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let executable = std::env::current_exe().context("cannot resolve the HZR executable")?;
+    let physical = executable.canonicalize().unwrap_or(executable);
+    if !is_versioned_install(&physical) && std::env::var_os("HZR_SERVICE_BINARY").is_none() {
+        return Ok(None);
+    }
+    let Ok(binary) = service_binary() else {
+        return Ok(None);
+    };
+    match launchd_runtime_binary(&binary) {
+        Ok(runtime) => Ok(Some(runtime)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Проверяет расхождение файла сервиса (на macOS и Linux) и копии `service/hzrd` на macOS.
+fn service_needs_reinstall(home: &Path, binary: &Path, definition_path: &Path) -> Result<bool> {
+    let expected = if cfg!(target_os = "macos") {
+        launchd_definition(home, binary)?
+    } else if cfg!(target_os = "linux") {
+        systemd_definition(home, binary)
+    } else {
+        return Ok(false);
+    };
+    if definition_has_drifted(definition_path, expected.as_bytes()) {
+        return Ok(true);
+    }
+    if definition_mode_differs(definition_path, SERVICE_DEFINITION_MODE) {
+        return Ok(true);
+    }
+    if cfg!(target_os = "macos") {
+        let runtime_binary = launchd_runtime_binary(binary)?;
+        let expected_bin = std::fs::read(binary).ok();
+        let installed_bin = std::fs::read(&runtime_binary).ok();
+        if expected_bin.is_some() && installed_bin != expected_bin {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Сравнивает содержимое файла сервиса на диске с ожидаемым шаблоном.
+fn definition_has_drifted(definition_path: &Path, expected: &[u8]) -> bool {
+    std::fs::read(definition_path).ok().as_deref() != Some(expected)
+}
+
+#[cfg(unix)]
+fn definition_mode_differs(definition_path: &Path, expected_mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::symlink_metadata(definition_path)
+        .ok()
+        .is_some_and(|meta| {
+            meta.is_file() && (meta.permissions().mode() & 0o777) != (expected_mode & 0o777)
+        })
+}
+
+#[cfg(not(unix))]
+fn definition_mode_differs(_definition_path: &Path, _expected_mode: u32) -> bool {
+    false
 }
 
 pub fn owned_definition_path() -> Result<Option<PathBuf>> {
@@ -228,69 +302,192 @@ fn is_versioned_install(executable: &Path) -> bool {
 }
 
 fn launchd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<ServiceReport> {
+    let domain = format!("gui/{}", user_id()?);
+    let manager = manager_command("HZR_LAUNCHCTL", "launchctl");
+    let mut runner = SystemRunner;
+    launchd_with_runner(action, home, binary, &domain, &manager, &mut runner)
+}
+
+/// Внутренняя реализация управления LaunchAgent с инъекцией исполнителя команд для тестов.
+fn launchd_with_runner(
+    action: ServiceCommand,
+    home: &Path,
+    binary: &Path,
+    domain: &str,
+    manager: &str,
+    runner: &mut impl CommandRunner,
+) -> Result<ServiceReport> {
     let runtime_binary = launchd_runtime_binary(binary)?;
-    let binary_changed = if matches!(
-        action,
-        ServiceCommand::Install | ServiceCommand::Start | ServiceCommand::Restart
-    ) {
-        install_runtime_binary(binary, &runtime_binary)?
-    } else {
-        false
-    };
     let definition = home
         .join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"));
     let rendered = launchd_definition(home, binary)?;
-    let changed = install_definition(action, &definition, rendered.as_bytes())?;
-    if action == ServiceCommand::Install {
-        std::fs::create_dir_all(home.join("Library/Logs/HZR"))
-            .context("failed to create HZR launchd log directory")?;
-    }
-    let domain = format!("gui/{}", user_id()?);
     let service = format!("{domain}/{LABEL}");
-    let manager = manager_command("HZR_LAUNCHCTL", "launchctl");
 
     match action {
         ServiceCommand::Install => {
-            // 0.9.6: re-bootstrap only when the definition changed or the job is not loaded.
-            // Every `bootout` + `bootstrap` makes Background Task Management re-register the
-            // agent, which re-posts the "hzrd may run in the background" notification and
-            // leaves the previous item generation behind as a duplicate row in
-            // System Settings > Login Items. An unchanged, loaded job only needs a restart.
-            let loaded = run_status(&manager, ["print", &service]).success();
-            if changed || !loaded {
-                let _ = run_status(&manager, ["bootout", &service]);
-                run(&manager, ["bootstrap", &domain, path_str(&definition)?])?;
+            crate::adoption::validate_lifecycle_target(&definition)?;
+            let content_changed = definition_has_drifted(&definition, rendered.as_bytes());
+            let loaded = runner.status(manager, &["print", &service]).success();
+            let needs_rebootstrap = content_changed || !loaded;
+
+            // Перезагрузка в launchd: выгружаем существующую службу и дожидаемся полного
+            // завершения старого `hzrd` ДО перезаписи plist и `service/hzrd`, чтобы избежать
+            // ошибки `launchctl bootstrap` exit 5 (I/O error) из-за гонки освобождения задания.
+            if needs_rebootstrap && loaded {
+                let _ = runner.status(manager, &["bootout", &service]);
+                wait_for_launchd_unload(runner, manager, &service);
             }
-            run(&manager, ["kickstart", "-k", &service])?;
+
+            let binary_changed = install_runtime_binary(binary, &runtime_binary)?;
+            let changed = install_definition(
+                action,
+                &definition,
+                rendered.as_bytes(),
+                Some(SERVICE_DEFINITION_MODE),
+            )?;
+            std::fs::create_dir_all(home.join("Library/Logs/HZR"))
+                .context("failed to create HZR launchd log directory")?;
+
+            if needs_rebootstrap {
+                bootstrap_with_retry(runner, manager, domain, &service, path_str(&definition)?)?;
+            }
+            runner_run(runner, manager, &["kickstart", "-k", &service])?;
+
+            let active = runner.status(manager, &["print", &service]).success();
+            Ok(ServiceReport {
+                manager: ServiceManager::Launchd,
+                action: action_name(action).to_owned(),
+                definition,
+                binary: runtime_binary,
+                active,
+                changed: changed || binary_changed,
+            })
         }
         ServiceCommand::Start | ServiceCommand::Restart => {
-            if !run_status(&manager, ["print", &service]).success() {
-                run(&manager, ["bootstrap", &domain, path_str(&definition)?])?;
+            let binary_changed = install_runtime_binary(binary, &runtime_binary)?;
+            let changed = install_definition(
+                action,
+                &definition,
+                rendered.as_bytes(),
+                Some(SERVICE_DEFINITION_MODE),
+            )?;
+            if !runner.status(manager, &["print", &service]).success() {
+                bootstrap_with_retry(runner, manager, domain, &service, path_str(&definition)?)?;
             }
-            let arguments = if action == ServiceCommand::Restart {
-                vec!["kickstart", "-k", service.as_str()]
+            if action == ServiceCommand::Restart {
+                runner_run(runner, manager, &["kickstart", "-k", &service])?;
             } else {
-                vec!["kickstart", service.as_str()]
-            };
-            run(&manager, arguments)?;
+                runner_run(runner, manager, &["kickstart", &service])?;
+            }
+            let active = runner.status(manager, &["print", &service]).success();
+            Ok(ServiceReport {
+                manager: ServiceManager::Launchd,
+                action: action_name(action).to_owned(),
+                definition,
+                binary: runtime_binary,
+                active,
+                changed: changed || binary_changed,
+            })
         }
         ServiceCommand::Stop => {
-            if run_status(&manager, ["print", &service]).success() {
-                run(&manager, ["bootout", &service])?;
+            let changed = install_definition(
+                action,
+                &definition,
+                rendered.as_bytes(),
+                Some(SERVICE_DEFINITION_MODE),
+            )?;
+            if runner.status(manager, &["print", &service]).success() {
+                runner_run(runner, manager, &["bootout", &service])?;
+                wait_for_launchd_unload(runner, manager, &service);
+            }
+            let active = runner.status(manager, &["print", &service]).success();
+            Ok(ServiceReport {
+                manager: ServiceManager::Launchd,
+                action: action_name(action).to_owned(),
+                definition,
+                binary: runtime_binary,
+                active,
+                changed,
+            })
+        }
+        ServiceCommand::Status => {
+            let changed = install_definition(
+                action,
+                &definition,
+                rendered.as_bytes(),
+                Some(SERVICE_DEFINITION_MODE),
+            )?;
+            let active = runner.status(manager, &["print", &service]).success();
+            Ok(ServiceReport {
+                manager: ServiceManager::Launchd,
+                action: action_name(action).to_owned(),
+                definition,
+                binary: runtime_binary,
+                active,
+                changed,
+            })
+        }
+    }
+}
+
+/// Ожидает, пока `launchctl print <service>` начнёт возвращать ненулевой код после `bootout`.
+fn wait_for_launchd_unload(runner: &mut impl CommandRunner, manager: &str, service: &str) {
+    for _ in 0..BOOTOUT_MAX_POLLS {
+        if !runner.status(manager, &["print", service]).success() {
+            return;
+        }
+        runner.sleep(BOOTOUT_POLL_INTERVAL);
+    }
+}
+
+/// Определяет временную ошибку `launchctl bootstrap` (exit 5 / Input/output error).
+fn is_transient_bootstrap_failure(result: &CommandResult) -> bool {
+    if result.status.code() == Some(5) {
+        return true;
+    }
+    let lower = result.stderr.to_ascii_lowercase();
+    lower.contains("input/output error")
+        || lower.contains("bootstrap failed: 5")
+        || lower.contains("service already loaded")
+}
+
+/// Выполняет `launchctl bootstrap` с ограниченными повторами при временной ошибке exit 5,
+/// проверяя `launchctl print` между попытками.
+fn bootstrap_with_retry(
+    runner: &mut impl CommandRunner,
+    manager: &str,
+    domain: &str,
+    service: &str,
+    definition: &str,
+) -> Result<()> {
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..=BOOTSTRAP_RETRY_BACKOFF_MS.len() {
+        let result = runner.output(manager, &["bootstrap", domain, definition])?;
+        if result.status.success() {
+            return Ok(());
+        }
+        let error = anyhow::anyhow!(
+            "{} exited with {}: {}",
+            manager,
+            result.status,
+            result.stderr.trim()
+        );
+        if !is_transient_bootstrap_failure(&result) {
+            return Err(error);
+        }
+        if runner.status(manager, &["print", service]).success() {
+            return Ok(());
+        }
+        last_error = Some(error);
+        if let Some(&delay_ms) = BOOTSTRAP_RETRY_BACKOFF_MS.get(attempt) {
+            runner.sleep(Duration::from_millis(delay_ms));
+            if runner.status(manager, &["print", service]).success() {
+                return Ok(());
             }
         }
-        ServiceCommand::Status => {}
     }
-    let active = run_status(&manager, ["print", &service]).success();
-    Ok(ServiceReport {
-        manager: ServiceManager::Launchd,
-        action: action_name(action).to_owned(),
-        definition,
-        binary: runtime_binary,
-        active,
-        changed: changed || binary_changed,
-    })
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("launchctl bootstrap failed")))
 }
 
 fn launchd_runtime_binary(bundle_binary: &Path) -> Result<PathBuf> {
@@ -338,24 +535,46 @@ fn install_runtime_binary(source: &Path, target: &Path) -> Result<bool> {
 }
 
 fn systemd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<ServiceReport> {
+    let manager = manager_command("HZR_SYSTEMCTL", "systemctl");
+    let mut runner = SystemRunner;
+    systemd_with_runner(action, home, binary, &manager, &mut runner)
+}
+
+/// Внутренняя реализация управления пользовательским unit systemd с инъекцией исполнителя команд.
+fn systemd_with_runner(
+    action: ServiceCommand,
+    home: &Path,
+    binary: &Path,
+    manager: &str,
+    runner: &mut impl CommandRunner,
+) -> Result<ServiceReport> {
     let definition = home
         .join(".config/systemd/user")
         .join(format!("{LABEL}.service"));
     let rendered = systemd_definition(home, binary);
-    let changed = install_definition(action, &definition, rendered.as_bytes())?;
-    let manager = manager_command("HZR_SYSTEMCTL", "systemctl");
+    let changed = install_definition(
+        action,
+        &definition,
+        rendered.as_bytes(),
+        Some(SERVICE_DEFINITION_MODE),
+    )?;
 
     match action {
         ServiceCommand::Install => {
-            run(&manager, ["--user", "daemon-reload"])?;
-            run(&manager, ["--user", "enable", "--now", LABEL])?;
+            // Перезагружаем конфигурацию, включаем автозапуск и явно перезапускаем unit,
+            // чтобы при обновлении уже активный `hzrd` перешёл на новый бинарник.
+            runner_run(runner, manager, &["--user", "daemon-reload"])?;
+            runner_run(runner, manager, &["--user", "enable", LABEL])?;
+            runner_run(runner, manager, &["--user", "restart", LABEL])?;
         }
-        ServiceCommand::Start => run(&manager, ["--user", "start", LABEL])?,
-        ServiceCommand::Stop => run(&manager, ["--user", "stop", LABEL])?,
-        ServiceCommand::Restart => run(&manager, ["--user", "restart", LABEL])?,
+        ServiceCommand::Start => runner_run(runner, manager, &["--user", "start", LABEL])?,
+        ServiceCommand::Stop => runner_run(runner, manager, &["--user", "stop", LABEL])?,
+        ServiceCommand::Restart => runner_run(runner, manager, &["--user", "restart", LABEL])?,
         ServiceCommand::Status => {}
     }
-    let active = run_status(&manager, ["--user", "is-active", "--quiet", LABEL]).success();
+    let active = runner
+        .status(manager, &["--user", "is-active", "--quiet", LABEL])
+        .success();
     Ok(ServiceReport {
         manager: ServiceManager::SystemdUser,
         action: action_name(action).to_owned(),
@@ -366,7 +585,12 @@ fn systemd(action: ServiceCommand, home: &Path, binary: &Path) -> Result<Service
     })
 }
 
-fn install_definition(action: ServiceCommand, path: &Path, rendered: &[u8]) -> Result<bool> {
+fn install_definition(
+    action: ServiceCommand,
+    path: &Path,
+    rendered: &[u8],
+    explicit_mode: Option<u32>,
+) -> Result<bool> {
     crate::adoption::validate_lifecycle_target(path)?;
     if action != ServiceCommand::Install {
         if action != ServiceCommand::Status && !path.is_file() {
@@ -377,12 +601,62 @@ fn install_definition(action: ServiceCommand, path: &Path, rendered: &[u8]) -> R
         }
         return Ok(false);
     }
-    let existing = std::fs::read(path).ok();
-    let changed = existing.as_deref() != Some(rendered);
+    let content_changed = definition_has_drifted(path, rendered);
+    let mode_changed = explicit_mode.is_some_and(|mode| definition_mode_differs(path, mode));
+    let changed = content_changed || mode_changed;
     if changed {
-        atomic_write(path, rendered)?;
+        atomic_write_with_mode(path, rendered, explicit_mode)?;
     }
     Ok(changed)
+}
+
+/// Результат выполнения системной команды сервис-менеджера.
+struct CommandResult {
+    status: ExitStatus,
+    stderr: String,
+}
+
+/// Абстракция запуска `launchctl`/`systemctl` и задержек для детерминированного тестирования.
+trait CommandRunner {
+    fn output(&mut self, program: &str, args: &[&str]) -> Result<CommandResult>;
+    fn status(&mut self, program: &str, args: &[&str]) -> ExitStatus;
+    fn sleep(&mut self, duration: Duration);
+}
+
+struct SystemRunner;
+
+impl CommandRunner for SystemRunner {
+    fn output(&mut self, program: &str, args: &[&str]) -> Result<CommandResult> {
+        let output = Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run {}", Path::new(program).display()))?;
+        Ok(CommandResult {
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn status(&mut self, program: &str, args: &[&str]) -> ExitStatus {
+        run_status(program, args)
+    }
+
+    fn sleep(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+fn runner_run(runner: &mut impl CommandRunner, program: &str, args: &[&str]) -> Result<()> {
+    let result = runner.output(program, args)?;
+    if !result.status.success() {
+        bail!(
+            "{} exited with {}: {}",
+            Path::new(program).display(),
+            result.status,
+            result.stderr.trim()
+        );
+    }
+    Ok(())
 }
 
 fn manager_command(variable: &str, default: &str) -> String {
@@ -655,5 +929,271 @@ mod tests {
             stable_service_binary(&physical).expect("stable service"),
             canonical_root.join("current/bin/hzrd")
         );
+    }
+
+    #[cfg(unix)]
+    struct FakeRunner {
+        calls: Vec<(String, Vec<String>)>,
+        sleeps: Vec<std::time::Duration>,
+        status_queue: std::collections::VecDeque<i32>,
+        output_queue: std::collections::VecDeque<(i32, String)>,
+        plist_snapshot_at_bootout: Option<Vec<u8>>,
+        plist_watch_path: Option<std::path::PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl FakeRunner {
+        fn new<'a>(
+            statuses: impl IntoIterator<Item = i32>,
+            outputs: impl IntoIterator<Item = (i32, &'a str)>,
+        ) -> Self {
+            Self {
+                calls: Vec::new(),
+                sleeps: Vec::new(),
+                status_queue: statuses.into_iter().collect(),
+                output_queue: outputs
+                    .into_iter()
+                    .map(|(code, stderr)| (code, stderr.to_owned()))
+                    .collect(),
+                plist_snapshot_at_bootout: None,
+                plist_watch_path: None,
+            }
+        }
+
+        fn exit_status(code: i32) -> std::process::ExitStatus {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw((code & 0xff) << 8)
+        }
+    }
+
+    #[cfg(unix)]
+    impl super::CommandRunner for FakeRunner {
+        fn output(&mut self, program: &str, args: &[&str]) -> anyhow::Result<super::CommandResult> {
+            self.calls.push((
+                program.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            let (code, stderr) = self
+                .output_queue
+                .pop_front()
+                .unwrap_or_else(|| (0, String::new()));
+            Ok(super::CommandResult {
+                status: Self::exit_status(code),
+                stderr,
+            })
+        }
+
+        fn status(&mut self, program: &str, args: &[&str]) -> std::process::ExitStatus {
+            if args.first() == Some(&"bootout") {
+                if let Some(path) = self.plist_watch_path.as_deref() {
+                    self.plist_snapshot_at_bootout = fs::read(path).ok();
+                }
+            }
+            self.calls.push((
+                program.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            let code = self.status_queue.pop_front().unwrap_or(0);
+            Self::exit_status(code)
+        }
+
+        fn sleep(&mut self, duration: std::time::Duration) {
+            self.sleeps.push(duration);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchd_install_boots_out_before_plist_write_polls_unload_sets_0644_and_retries_exit_5() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("temporary installation");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let home = root.join("home");
+        let release_bin = root.join("versions/v0.13.1/bin");
+        fs::create_dir_all(&release_bin).expect("release bin");
+        fs::write(release_bin.join("hzrd"), b"new-hzrd-binary").expect("new binary");
+        std::os::unix::fs::symlink(root.join("versions/v0.13.1"), root.join("current"))
+            .expect("current symlink");
+        let binary = root.join("current/bin/hzrd");
+
+        // Создаём устаревший plist с правами 0600 (как в 0.13.0), чтобы проверить
+        // порядок bootout -> ожидание -> перезапись plist 0644 -> bootstrap retry.
+        let plist_path = home
+            .join("Library/LaunchAgents")
+            .join(format!("{}.plist", super::LABEL));
+        fs::create_dir_all(plist_path.parent().expect("LaunchAgents")).expect("LaunchAgents dir");
+        fs::write(&plist_path, b"old-plist-content").expect("old plist");
+        fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o600)).expect("0600 mode");
+
+        // Очередь status():
+        // 1) print (loaded = true) -> 0
+        // 2) bootout -> 0
+        // 3) print poll #1 (ещё выгружается) -> 0
+        // 4) print poll #2 (выгружен) -> 113
+        // 5) print между 1-й ошибкой bootstrap (exit 5) -> 113
+        // 6) print после backoff 150ms -> 113
+        // 7) финальный print (active = true) -> 0
+        let mut runner = FakeRunner::new(
+            [0, 0, 0, 113, 113, 113, 0],
+            [
+                (5, "Bootstrap failed: 5: Input/output error"),
+                (0, ""),
+                (0, ""),
+            ],
+        );
+        runner.plist_watch_path = Some(plist_path.clone());
+
+        let report = super::launchd_with_runner(
+            crate::cli::ServiceCommand::Install,
+            &home,
+            &binary,
+            "gui/501",
+            "launchctl",
+            &mut runner,
+        )
+        .expect("launchd install must succeed after transient exit 5");
+
+        assert!(report.active);
+        assert!(report.changed);
+        // `bootout` должен вызываться до перезаписи plist.
+        assert_eq!(
+            runner.plist_snapshot_at_bootout.as_deref(),
+            Some(b"old-plist-content".as_slice())
+        );
+        // Новый plist должен иметь права 0644.
+        assert_eq!(
+            fs::metadata(&plist_path)
+                .expect("plist metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        // Должны быть паузы: 75ms на опрос выгрузки + 150ms на повтор bootstrap.
+        assert_eq!(
+            runner.sleeps,
+            vec![
+                super::BOOTOUT_POLL_INTERVAL,
+                std::time::Duration::from_millis(150),
+            ]
+        );
+        let verbs: Vec<&str> = runner
+            .calls
+            .iter()
+            .filter_map(|(_, args)| args.first().map(String::as_str))
+            .collect();
+        assert_eq!(
+            verbs,
+            vec![
+                "print",
+                "bootout",
+                "print",
+                "print",
+                "bootstrap",
+                "print",
+                "print",
+                "bootstrap",
+                "kickstart",
+                "print",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchd_bootstrap_fails_immediately_on_non_transient_error() {
+        let directory = tempdir().expect("temporary installation");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let home = root.join("home");
+        let release_bin = root.join("versions/v0.13.1/bin");
+        fs::create_dir_all(&release_bin).expect("release bin");
+        fs::write(release_bin.join("hzrd"), b"hzrd").expect("binary");
+        std::os::unix::fs::symlink(root.join("versions/v0.13.1"), root.join("current"))
+            .expect("current symlink");
+        let binary = root.join("current/bin/hzrd");
+
+        // print -> 113 (не загружен); bootstrap -> exit 2 (не временная ошибка).
+        let mut runner = FakeRunner::new([113], [(2, "Bootstrap failed: 2: No such file")]);
+        let error = super::launchd_with_runner(
+            crate::cli::ServiceCommand::Install,
+            &home,
+            &binary,
+            "gui/501",
+            "launchctl",
+            &mut runner,
+        )
+        .expect_err("non-transient bootstrap failure must not retry");
+        assert!(error.to_string().contains("No such file"), "{error}");
+        assert!(
+            runner.sleeps.is_empty(),
+            "non-transient error must not sleep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_install_runs_daemon_reload_enable_and_restart_and_detects_drift() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("temporary installation");
+        let root = directory.path().canonicalize().expect("canonical root");
+        let home = root.join("home");
+        let binary = root.join("current/bin/hzrd");
+
+        let mut runner = FakeRunner::new([0], [(0, ""), (0, ""), (0, "")]);
+        let report = super::systemd_with_runner(
+            crate::cli::ServiceCommand::Install,
+            &home,
+            &binary,
+            "systemctl",
+            &mut runner,
+        )
+        .expect("systemd install");
+
+        assert!(report.active);
+        assert!(report.changed);
+        assert_eq!(
+            fs::metadata(&report.definition)
+                .expect("unit metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let calls: Vec<Vec<String>> = runner.calls.into_iter().map(|(_, args)| args).collect();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["--user".to_owned(), "daemon-reload".to_owned()],
+                vec![
+                    "--user".to_owned(),
+                    "enable".to_owned(),
+                    super::LABEL.to_owned()
+                ],
+                vec![
+                    "--user".to_owned(),
+                    "restart".to_owned(),
+                    super::LABEL.to_owned()
+                ],
+                vec![
+                    "--user".to_owned(),
+                    "is-active".to_owned(),
+                    "--quiet".to_owned(),
+                    super::LABEL.to_owned()
+                ],
+            ]
+        );
+        // Проверяем обнаружение расхождения unit-файла.
+        let expected = systemd_definition(&home, &binary);
+        assert!(!super::definition_has_drifted(
+            &report.definition,
+            expected.as_bytes()
+        ));
+        fs::write(&report.definition, b"[Unit]\nDescription=stale\n").expect("stale unit");
+        assert!(super::definition_has_drifted(
+            &report.definition,
+            expected.as_bytes()
+        ));
     }
 }

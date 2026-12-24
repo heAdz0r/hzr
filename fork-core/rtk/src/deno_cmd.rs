@@ -17,7 +17,9 @@ pub fn run(args: &[String], verbose: u8) -> Result<()> {
         Some((sub, rest)) => (sub.as_str(), rest),
         None => return passthrough(args, verbose),
     };
-    let watch = rest.iter().any(|a| a == "--watch" || a.starts_with("--watch="));
+    let watch = rest
+        .iter()
+        .any(|a| a == "--watch" || a.starts_with("--watch="));
     match subcommand {
         "lint" | "check" if !watch => run_filtered(subcommand, rest, verbose, filter_deno_output),
         "test" if !watch && !chose_output_format(rest) => {
@@ -57,7 +59,12 @@ fn run_filtered(
     let filtered = crate::guard::guard_exit(&raw, exit_code, label.trim_end(), &filter(&raw));
     let hint = crate::tee::tee_and_hint(&raw, &format!("deno_{subcommand}"), exit_code);
     let shown = crate::runner::emit_guarded(&filtered, hint.as_deref(), &raw);
-    timer.track(label.trim_end(), &format!("rtk {}", label.trim_end()), &raw, &shown);
+    timer.track(
+        label.trim_end(),
+        &format!("rtk {}", label.trim_end()),
+        &raw,
+        &shown,
+    );
     if exit_code != 0 {
         std::process::exit(exit_code);
     }

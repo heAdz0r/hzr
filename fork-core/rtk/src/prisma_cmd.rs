@@ -98,7 +98,9 @@ fn run_migrate(subcommand: MigrateSubcommand, args: &[String], verbose: u8) -> R
         eprintln!("Running: {}", cmd_name);
     }
 
-    let output = cmd.output_relayed().context("Failed to run prisma migrate")?;
+    let output = cmd
+        .output_relayed()
+        .context("Failed to run prisma migrate")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -137,7 +139,9 @@ fn run_db_push(args: &[String], verbose: u8) -> Result<()> {
         eprintln!("Running: prisma db push");
     }
 
-    let output = cmd.output_relayed().context("Failed to run prisma db push")?;
+    let output = cmd
+        .output_relayed()
+        .context("Failed to run prisma db push")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
