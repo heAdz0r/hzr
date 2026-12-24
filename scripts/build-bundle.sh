@@ -287,14 +287,14 @@ fi
 # 0.13.0: ICM 0.11.9 ships recall v2 with native filter headroom and a matching Cargo.lock;
 # only the parent-watchdog patch remains.
 verify_sha256 \
-  "a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323" \
+  "c1c3cbce074cf3c517a302f76fedfb9968267b80156b8571ef6690ca4ae5005c" \
   "${HZR_REPOSITORY_ROOT}/patches/icm/0.11.9-exit-with-parent.patch"
 hzr_build_stage "Building the pinned ICM engine"
 HZR_RUST_TOOLCHAIN_KEY="$(component_cache_key "$(rustc -Vv)" "$(cargo -V)")"
 HZR_ICM_LICENSE_SOURCE="${HZR_BUILD_TEMP}/icm.LICENSE"
 HZR_ICM_CACHE_KEY="$(component_cache_key \
   icm 0.11.9 34626a69996e8dc983a7c64d96400dc06807f045 \
-  a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323 \
+  c1c3cbce074cf3c517a302f76fedfb9968267b80156b8571ef6690ca4ae5005c \
   http-api,backend-sqlite "${HZR_PLATFORM}" \
   "${HZR_RUST_TOOLCHAIN_KEY}" "${HZR_BUILD_SCRIPT_SHA256}")"
 if restore_cached_component \

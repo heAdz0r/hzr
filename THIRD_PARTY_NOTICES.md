@@ -73,7 +73,7 @@ HZR applies `patches/icm/0.11.9-exit-with-parent.patch` to the pinned ICM 0.11.9
 adds an opt-in parent watchdog to `icm serve`: when the launcher exports `ICM_EXIT_WITH_PARENT_PID`,
 the server exits once that parent process is gone, so an HZR daemon that was killed or crashed can
 no longer leave an orphaned memory server behind. Patch SHA-256:
-`a1a2ac0df43658dad572fdad3110e564bfb5bc2a25e25af1e8d5a37b60330323`. ICM 0.11.9 ships recall v2 with
+`c1c3cbce074cf3c517a302f76fedfb9968267b80156b8571ef6690ca4ae5005c`. ICM 0.11.9 ships recall v2 with
 native filter headroom and an up-to-date `Cargo.lock` upstream, so the earlier 0.10.61 lockfile
 and headroom patches are no longer needed. Modified-source distributions must retain ICM's
 Apache-2.0 license and identify this change. Patch SHA-256:
