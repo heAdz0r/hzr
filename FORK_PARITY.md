@@ -1,7 +1,7 @@
-# HZR 0.13.1 — fork-core parity ledger
+# HZR 0.13.2 — fork-core parity ledger
 
-**Audit date:** 2026-12-24
-**Status:** HZR 0.13.1 preserves the imported command surface while improving security, diagnostic fidelity, filter compactness, effective routing, and honest accounting. Current changes remain subject to the complete deterministic gate.
+**Audit date:** 2027-01-01
+**Status:** HZR 0.13.2 changes daemon storage accounting and leaves the fork-core engine unchanged.
 **Import baseline:** exact `heAdz0r/rtk` worktree snapshot `0.44.1-fork.1` at HZR tag `v0.1.0`
 **Current runtime core:** HZR-owned evolvable `fork-core/rtk` `1.4.0-fork.2`, derived from that complete baseline and synced selectively with upstream `rtk-ai/rtk` v1.4.0 (Apache-2.0 `src/` and `text/` only)
 

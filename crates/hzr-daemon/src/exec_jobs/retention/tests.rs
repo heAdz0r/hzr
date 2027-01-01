@@ -364,6 +364,64 @@ async fn spilled_output_reads_hold_the_same_lease_as_reclamation() {
 }
 
 #[test]
+fn recent_burst_admits_another_command_without_expiring_results() {
+    let directory = tempfile::tempdir().expect("store fixture");
+    let jobs = ExecJobs::new(directory.path()).expect("store");
+    let approvals = crate::approval::ApprovalStore::default();
+    for index in 1..=1_000 {
+        let id = uuid::Uuid::from_u128(index).to_string();
+        let record = JobRecord {
+            workspace: directory.path().to_owned(),
+            request_hash: "recent".into(),
+            snapshot: ExecJobSnapshot {
+                operation_id: id.clone(),
+                state: ExecJobState::Completed,
+                revision: 2,
+                outcome: None,
+                delivery: None,
+                error: None,
+            },
+        };
+        fs::write(
+            jobs.path(&id).expect("record path"),
+            serde_json::to_vec(&record).expect("serialize recent record"),
+        )
+        .expect("write recent record");
+    }
+    jobs.refresh_usage_cache().expect("refresh usage");
+    jobs.reserve_record_capacity(0, &approvals)
+        .expect("recent results fit the byte budget");
+    assert_eq!(jobs.usage().expect("stored records").records.len(), 1_000);
+    let first = uuid::Uuid::from_u128(1).to_string();
+    let path = jobs.path(&first).expect("first record path");
+    let loaded = jobs.read_full_record(&path).expect("first result retained");
+    assert_eq!(loaded.snapshot.revision, 2);
+    assert!(jobs.receipts.read(&first).expect("check receipt").is_none());
+}
+
+#[test]
+fn replay_database_has_its_own_budget_but_unrelated_files_still_count() {
+    let directory = tempfile::tempdir().expect("store fixture");
+    let jobs = ExecJobs::new(directory.path()).expect("store");
+    let approvals = crate::approval::ApprovalStore::default();
+    let db = jobs.directory.join("replay.sqlite");
+    let original = jobs.usage().expect("original usage").bytes;
+    let sql = rusqlite::Connection::open(db).expect("open replay database");
+    sql.execute_batch(
+        "CREATE TABLE fixture (payload BLOB); INSERT INTO fixture VALUES (zeroblob(65536));",
+    )
+    .expect("grow replay database");
+    drop(sql);
+    assert_eq!(jobs.usage().expect("live usage").bytes, original);
+    let unrelated = jobs.directory.join("another.sqlite");
+    fs::File::create(unrelated)
+        .expect("create unrelated file")
+        .set_len(super::MAX_STORE_BYTES)
+        .expect("fill live budget");
+    assert!(jobs.reserve_record_capacity(0, &approvals).is_err());
+}
+
+#[test]
 fn byte_pressure_reclaims_old_spills_even_below_the_record_count_limit() {
     let directory = tempfile::tempdir().expect("store fixture");
     let jobs = ExecJobs::new(directory.path()).expect("store");
@@ -417,7 +475,7 @@ fn active_completion_reservations_and_private_registry_quota_are_preserved() {
         .expect("fifteenth reservation fits");
     assert!(
         jobs.reserve_record_capacity(15, &approvals).is_err(),
-        "do not weaken existing 2GiB completion reservation"
+        "do not overbook the 128 MiB live payload budget"
     );
     for path in [
         jobs.directory.join("replay.sqlite"),

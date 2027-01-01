@@ -94,7 +94,10 @@ impl ExecJobs {
                     }
                     usage.bytes = usage.bytes.saturating_add(metadata.len());
                 }
-            } else {
+            } else if path.file_name().is_none_or(|name| name != "replay.sqlite") {
+                // The permanent database is bounded by ReceiptStore::open_unvalidated.
+                // Counting its pages here would eventually stop even an empty job store.
+                // Keep unknown files and journal sidecars charged to the live budget.
                 usage.bytes = usage.bytes.saturating_add(metadata.len());
                 if path
                     .extension()
@@ -217,7 +220,11 @@ impl ExecJobs {
         if !final_usage.fits(reserved) {
             return Err(ApiError::service(
                 "execution_store_capacity",
-                "execution storage is reserved by active or recent results; retry after the one-hour result grace period; replay receipts are never discarded",
+                format!(
+                    "execution storage full ({}/{MAX_RECORDS} records, {} bytes + {reserved} reserved, {MAX_STORE_BYTES} limit). Retry when jobs finish or results age past one hour. Replay receipts are retained separately.",
+                    final_usage.records.len(),
+                    final_usage.bytes,
+                ),
                 true,
             ));
         }

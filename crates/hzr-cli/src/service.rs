@@ -1010,10 +1010,10 @@ mod tests {
         let directory = tempdir().expect("temporary installation");
         let root = directory.path().canonicalize().expect("canonical root");
         let home = root.join("home");
-        let release_bin = root.join("versions/v0.13.1/bin");
+        let release_bin = root.join("versions/v0.13.2/bin");
         fs::create_dir_all(&release_bin).expect("release bin");
         fs::write(release_bin.join("hzrd"), b"new-hzrd-binary").expect("new binary");
-        std::os::unix::fs::symlink(root.join("versions/v0.13.1"), root.join("current"))
+        std::os::unix::fs::symlink(root.join("versions/v0.13.2"), root.join("current"))
             .expect("current symlink");
         let binary = root.join("current/bin/hzrd");
 
@@ -1106,10 +1106,10 @@ mod tests {
         let directory = tempdir().expect("temporary installation");
         let root = directory.path().canonicalize().expect("canonical root");
         let home = root.join("home");
-        let release_bin = root.join("versions/v0.13.1/bin");
+        let release_bin = root.join("versions/v0.13.2/bin");
         fs::create_dir_all(&release_bin).expect("release bin");
         fs::write(release_bin.join("hzrd"), b"hzrd").expect("binary");
-        std::os::unix::fs::symlink(root.join("versions/v0.13.1"), root.join("current"))
+        std::os::unix::fs::symlink(root.join("versions/v0.13.2"), root.join("current"))
             .expect("current symlink");
         let binary = root.join("current/bin/hzrd");
 

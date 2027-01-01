@@ -27,10 +27,11 @@ const MAX_JOB_MS: u64 = 30 * 60 * 1000;
 const DEFAULT_JOB_MS: u64 = 30 * 60 * 1000;
 const MAX_ACTIVE_JOBS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
-/// Ужесточённый лимит объёма хранилища `exec-jobs` (128 МиБ вместо 2 ГиБ).
+/// Live records, output and outstanding completions. Replay has a separate SQLite limit.
 const MAX_STORE_BYTES: u64 = 128 * 1024 * 1024;
-/// Ужесточённый лимит числа незаархивированных JSON-записей (1 000 вместо 20 000).
-const MAX_RECORDS: usize = 1_000;
+/// Bound directory scans independently of payload size. All workspaces share one
+/// result grace window, so allow bursts of small commands within the byte budget.
+const MAX_RECORDS: usize = 4_096;
 const DEFAULT_OUTPUT_BYTES: u64 = 64 * 1024;
 /// Файл-маркер, подтверждающий, что активные задачи отслеживаются через `<id>.running`.
 const RUNNING_MARKERS_FLAG: &str = "running-markers-v1";

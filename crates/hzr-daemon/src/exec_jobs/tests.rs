@@ -1,7 +1,7 @@
 use std::fs;
 
 #[tokio::test]
-async fn terminal_history_at_twenty_thousand_entries_allows_a_new_command() {
+async fn terminal_history_at_record_capacity_allows_a_new_command() {
     let (directory, state) = fixture().await;
     let workspace = directory.path().canonicalize().expect("workspace");
     let modified = std::time::SystemTime::now() - Duration::from_secs(7200);

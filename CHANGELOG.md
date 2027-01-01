@@ -4,6 +4,16 @@ All notable HZR changes are documented here. HZR follows semantic versioning whi
 
 ## [Unreleased]
 
+## [0.13.2] - 2027-01-01
+
+### Fixed
+
+- Allow up to 4,096 live execution records within the 128 MiB payload limit,
+  preserving recent results and active jobs during bursts across workspaces.
+- Charge the replay database only against its existing 256 MiB SQLite limit.
+  Keep unknown files and output streams in payload accounting. Show record
+  and byte usage with reservations when dispatch really cannot proceed.
+
 ## [0.13.1] - 2026-12-24
 
 ### Security
@@ -2455,3 +2465,4 @@ First public HZR release.
 [0.12.1]: https://github.com/heAdz0r/hzr/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/heAdz0r/hzr/compare/v0.11.5...v0.12.0
 [0.11.5]: https://github.com/heAdz0r/hzr/compare/v0.11.4...v0.11.5
+[0.13.2]: https://github.com/heAdz0r/hzr/compare/v0.13.1...v0.13.2
